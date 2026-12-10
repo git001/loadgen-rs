@@ -47,11 +47,14 @@ impl Haterm {
             eprintln!("HATERM_IMAGE not set: HATerm integration test skipped");
             return None;
         };
-        let podman: Vec<String> = std::env::var("HATERM_PODMAN")
-            .unwrap_or_else(|_| "podman".to_string())
-            .split_whitespace()
-            .map(str::to_string)
-            .collect();
+        let podman = match std::env::var("HATERM_PODMAN") {
+            Ok(command) => command,
+            Err(std::env::VarError::NotPresent) => "podman".to_string(),
+            Err(std::env::VarError::NotUnicode(raw)) => {
+                panic!("HATERM_PODMAN is not valid UTF-8: {raw:?}")
+            }
+        };
+        let podman: Vec<String> = podman.split_whitespace().map(str::to_string).collect();
         let base: u16 = std::env::var("HATERM_BASE_PORT")
             .ok()
             .map(|v| v.parse().expect("HATERM_BASE_PORT must be a port number"))
