@@ -233,7 +233,7 @@ pub fn print_summary(report: &RunReport) {
     }
     if report.refused_retries > 0 {
         println!(
-            "Retried:          {} (not processed by the server: REFUSED_STREAM, above GOAWAY)",
+            "Retried:          {} (not processed by the server: H2 REFUSED_STREAM/GOAWAY, H1 closed keep-alive)",
             report.refused_retries
         );
     }

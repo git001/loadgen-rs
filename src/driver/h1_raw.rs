@@ -9,9 +9,10 @@ use tokio_rustls::TlsConnector;
 use tokio_rustls::client::TlsStream;
 
 use super::{
-    IpVersion, RequestConfig, RequestError, RequestResult, TlsInfo, maybe_enable_tcp_quickack,
-    tls_info_from_rustls_conn,
+    IpVersion, RequestConfig, RequestError, RequestResult, Retry, TlsInfo,
+    maybe_enable_tcp_quickack, tls_info_from_rustls_conn,
 };
+use crate::metrics::ErrorClass;
 
 #[derive(Debug)]
 pub struct H1RawConnection {
@@ -24,6 +25,12 @@ pub struct H1RawConnection {
     request_head: Option<Vec<u8>>,
     read_buf: Vec<u8>,
     read_pos: usize,
+    /// The connection waited idle for this request: kept alive after a
+    /// response, or connected ahead (`mark_idle`). The server may have
+    /// closed it meanwhile.
+    waited: bool,
+    /// A byte of the current response has arrived.
+    response_seen: bool,
 }
 
 #[derive(Debug)]
@@ -71,6 +78,11 @@ impl H1RawConnection {
         self.stream.is_none()
     }
 
+    /// The connection was made ahead and waits idle for its first request.
+    pub fn mark_idle(&mut self) {
+        self.waited = true;
+    }
+
     pub fn prepare_request_template(&mut self, config: &RequestConfig) {
         if self.request_head.is_none() {
             self.request_head = Some(build_request_head(
@@ -96,6 +108,8 @@ impl H1RawConnection {
         let bytes_out = self
             .bytes_out_estimate
             .expect("raw h1 bytes_out estimate should be prepared");
+        let waited = self.waited;
+        self.response_seen = false;
 
         let fut = async {
             let stream = self
@@ -161,9 +175,29 @@ impl H1RawConnection {
             })
         };
 
-        tokio::time::timeout(request_timeout, fut)
+        let result = tokio::time::timeout(request_timeout, fut)
             .await
-            .map_err(|_| RequestError::timeout("Request timed out"))?
+            .map_err(|_| RequestError::timeout("Request timed out"))?;
+        match result {
+            Ok(r) => {
+                self.waited = true;
+                Ok(r)
+            }
+            // A connection that waited idle failed before any byte of the
+            // response: the server most likely closed it meanwhile and did
+            // not process the request. An idempotent one may be sent again
+            // on a new connection (RFC 9110 9.2.2, RFC 9112 9.3.1).
+            Err(mut e)
+                if waited
+                    && !self.response_seen
+                    && !matches!(e.class, ErrorClass::Timeout)
+                    && config.method.is_idempotent() =>
+            {
+                e.retry = Retry::NewConnection;
+                Err(e)
+            }
+            Err(e) => Err(e),
+        }
     }
 
     async fn read_response_head(&mut self, start: Instant) -> Result<ResponseHead, RequestError> {
@@ -359,6 +393,7 @@ impl H1RawConnection {
         let mut tmp = [0u8; 16 * 1024];
         let n = self.read_stream(&mut tmp).await?;
         if n > 0 {
+            self.response_seen = true;
             self.read_buf.extend_from_slice(&tmp[..n]);
         }
         Ok(n)
@@ -513,6 +548,8 @@ impl H1RawFactory {
             request_head: None,
             read_buf: Vec::with_capacity(64 * 1024),
             read_pos: 0,
+            waited: false,
+            response_seen: false,
         })
     }
 }

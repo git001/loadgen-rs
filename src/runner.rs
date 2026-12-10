@@ -984,6 +984,8 @@ async fn timed_connect(
             metrics.record_connect(connect_us, Some(conn.remote_addr()));
             let mut conn = conn;
             conn.prepare_request_template(config);
+            // it waits for the run to start: the server may close it meanwhile
+            conn.mark_idle();
             if let Some(info) = conn.tls_info() {
                 metrics.record_tls_info(info.protocol.as_deref(), info.cipher.as_deref());
             }

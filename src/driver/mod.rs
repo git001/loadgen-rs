@@ -51,8 +51,10 @@ pub enum Retry {
     /// The server refused the stream (`REFUSED_STREAM`): again on the same
     /// connection.
     SameConnection,
-    /// The stream was above the last one a `GOAWAY` names: again on a new
-    /// connection.
+    /// Again on a new connection: an HTTP/2 stream above the last one a
+    /// `GOAWAY` names, or an idempotent HTTP/1.1 request on a connection
+    /// that waited idle (kept alive, or made ahead) and failed before any
+    /// byte of the response.
     NewConnection,
 }
 
@@ -232,6 +234,15 @@ impl Connection {
             Connection::H1Raw(c) => c.remote_addr(),
             Connection::H2(c) => c.remote_addr(),
             Connection::H3(c) => c.remote_addr(),
+        }
+    }
+
+    /// The connection was made ahead (before the run starts) and waits idle
+    /// for its first request: HTTP/1.1 may then retry a request the server
+    /// did not answer, as on a kept-alive connection.
+    pub fn mark_idle(&mut self) {
+        if let Connection::H1Raw(c) = self {
+            c.mark_idle();
         }
     }
 

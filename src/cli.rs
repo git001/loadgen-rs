@@ -66,9 +66,11 @@ pub struct Cli {
     pub request_timeout: Duration,
 
     /// Send a request again, at most this often, when the server did not
-    /// process it (HTTP/2 REFUSED_STREAM, or a stream above the last one
-    /// a GOAWAY names; RFC 9113 8.7), as browsers do. 0 counts it as
-    /// failed, as h2load does.
+    /// process it, as browsers do: HTTP/2 REFUSED_STREAM, or a stream above
+    /// the last one a GOAWAY names (RFC 9113 8.7); HTTP/1.1: an idempotent
+    /// request on an idle connection (kept alive, or made ahead) that the
+    /// server closed before any byte of the response (RFC 9110 9.2.2). 0
+    /// counts it as failed, as h2load does.
     #[arg(long = "retry-refused", default_value_t = 0)]
     pub retry_refused: u32,
 
