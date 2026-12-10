@@ -5,8 +5,8 @@
 //!   rates (their sum is at most 1.0).
 //! - `--bad-share` makes only that share of the clients (connections) bad,
 //!   spread evenly over the client indexes; the others behave.
-//! - `--seed`: every lane has its own random generator, derived from the
-//!   seed and its lane index; whether its n-th request is disturbed depends
+//! - `--seed`: every lane (HTTP/3: every client) has its own random
+//!   generator, derived from the seed and its index; whether its n-th request is disturbed depends
 //!   only on the seed, the lane and n. With `-D` the number of requests
 //!   depends on the run time; use `-n` to repeat a run exactly.
 //! - A disturbed request counts in `requests_completed` and `bad_total`, not
@@ -75,7 +75,7 @@ pub enum BodyMode {
     Long,
     /// Close the connection (H1) or reset the stream (H2) in the body.
     Abort,
-    /// HTTP/2 only: END_STREAM before the announced end.
+    /// HTTP/2 and HTTP/3 only: end of the stream before the announced end.
     EarlyEnd,
 }
 
@@ -125,8 +125,8 @@ pub struct BadArgs {
     #[arg(long = "bad-share")]
     pub bad_share: Option<f64>,
 
-    /// Rate (0.0..=1.0) of requests cancelled in the response: H2
-    /// RST_STREAM(CANCEL), H1 closing the connection.
+    /// Rate (0.0..=1.0) of requests cancelled in the response: H1 closing
+    /// the connection, H2 RST_STREAM(CANCEL), H3 STOP_SENDING.
     #[arg(long = "bad-cancel")]
     pub bad_cancel: Option<f64>,
 
@@ -175,7 +175,7 @@ pub struct BadArgs {
     #[arg(long = "bad-body")]
     pub bad_body: Option<f64>,
 
-    /// short, long, abort, early-end (HTTP/2 only).
+    /// short, long, abort, early-end (HTTP/2 and HTTP/3 only).
     #[arg(long = "bad-body-mode")]
     pub bad_body_mode: Option<BodyMode>,
 
@@ -226,6 +226,14 @@ impl BadKind {
     }
 
     /// Faults loadgen-rs can already cause; the others fail at start.
+    /// Faults built for HTTP/3 too.
+    fn on_h3(self) -> bool {
+        match self {
+            BadKind::Cancel => true,
+            BadKind::SlowRead | BadKind::SlowSend | BadKind::Body(..) | BadKind::Drop(..) => false,
+        }
+    }
+
     fn implemented(self) -> bool {
         match self {
             BadKind::Cancel => true,
@@ -379,9 +387,6 @@ impl BadArgs {
         if !(share.is_finite() && (0.0..=1.0).contains(&share)) {
             bail!("--bad-share must be from 0.0 to 1.0, got {share}");
         }
-        if protocol == Protocol::H3 {
-            bail!("--bad-<name> options support HTTP/1.1 and HTTP/2, not HTTP/3");
-        }
 
         if let Some(after) = self.bad_cancel_after
             && after > CANCEL_AFTER_MAX
@@ -414,11 +419,11 @@ impl BadArgs {
             );
         }
         if self.bad_slow_send.is_some()
-            && protocol == Protocol::H2
+            && protocol != Protocol::H1
             && self.bad_slow_send_part.unwrap_or_default() == SlowSendPart::Head
         {
             bail!(
-                "--bad-slow-send on HTTP/2 can send only the body slowly: add --bad-slow-send-part body"
+                "--bad-slow-send on HTTP/2 and HTTP/3 can send only the body slowly: add --bad-slow-send-part body"
             );
         }
         let body_mode = self.bad_body_mode.unwrap_or_default();
@@ -428,8 +433,8 @@ impl BadArgs {
                     "--bad-body needs a request body (--data/--data-file) and e.g. --method POST"
                 );
             }
-            if body_mode == BodyMode::EarlyEnd && protocol != Protocol::H2 {
-                bail!("--bad-body-mode early-end is HTTP/2 only");
+            if body_mode == BodyMode::EarlyEnd && protocol == Protocol::H1 {
+                bail!("--bad-body-mode early-end is for HTTP/2 and HTTP/3 only");
             }
         }
 
@@ -449,6 +454,9 @@ impl BadArgs {
         for (kind, _) in &kinds {
             if !kind.implemented() {
                 bail!("{} is not implemented yet", kind.option());
+            }
+            if protocol == Protocol::H3 && !kind.on_h3() {
+                bail!("{} is not implemented for HTTP/3 yet", kind.option());
             }
         }
 
@@ -797,7 +805,7 @@ mod tests {
             error(&["--bad-cancel", "0.1", "--bad-share", "2"], Protocol::H1)
                 .contains("--bad-share")
         );
-        assert!(error(&["--bad-cancel", "0.1"], Protocol::H3).contains("not HTTP/3"));
+        assert!(check(&["--bad-cancel", "0.1"], Protocol::H3).is_ok());
         assert!(
             error(
                 &["--bad-slow-read", "0.1", "--bad-slow-read-for", "7200s"],
@@ -830,7 +838,7 @@ mod tests {
             early_end
                 .expect_err("start error")
                 .to_string()
-                .contains("HTTP/2 only")
+                .contains("HTTP/2 and HTTP/3 only")
         );
     }
 

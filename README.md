@@ -214,7 +214,7 @@ loadgen-rs -n 100 -c 4 -k --alpn-list=h2 https://self-signed.example.com/
 | `--no-human` | Suppress human-readable summary, emit only machine output | false |
 | `--tail-friendly` | Favor p99/latency fairness over peak throughput | false |
 | `--metrics-sample <N>` | Record latency/TTFB for every Nth success (1 = all) | 1 |
-| `--bad-cancel <RATE>` | Badly behaving clients: cancel this share of requests in the response (H2 `RST_STREAM(CANCEL)`, H1 close); see below | — |
+| `--bad-cancel <RATE>` | Badly behaving clients: cancel this share of requests in the response (H1 close, H2 `RST_STREAM(CANCEL)`, H3 `STOP_SENDING`); see below | — |
 | `--bad-cancel-after <BYTES>` | Cancel after this many body bytes (0 = right after the head) | random inside the body |
 | `--bad-share <FRAC>` | Share of the clients (connections) that behave badly | 1.0 |
 | `--seed <N>` | Seed for the faults | random, reported |
@@ -223,14 +223,14 @@ loadgen-rs -n 100 -c 4 -k --alpn-list=h2 https://self-signed.example.com/
 
 `--bad-<name> RATE` options make clients misbehave on purpose, countably and repeatably, to
 show that a server detects and cleans up each fault while the good clients next to them get
-through. HTTP/1.1 and HTTP/2; options that do not apply (HTTP/3, …) fail at start.
+through. HTTP/1.1, HTTP/2 and HTTP/3; options that do not apply to a protocol fail at start.
 
 - Each request of a bad client gets at most one fault, drawn weighted by the rates (their sum
   is at most 1.0). Only measured requests are disturbed (not during warm-up).
 - `--bad-share FRAC`: exactly `floor(n * FRAC)` of the first n clients are bad, spread evenly;
-  all streams of a bad HTTP/2 connection are. The others behave.
-- `--seed N`: each lane draws from its own generator (seed and lane index): the same seed and
-  options disturb the same requests of each lane. With `-D` the number of requests depends on
+  all streams of a bad HTTP/2 or HTTP/3 connection are. The others behave.
+- `--seed N`: each lane (HTTP/3: each client) draws from its own generator (seed and its
+  index): the same seed and options disturb the same requests of each lane. With `-D` the number of requests depends on
   the run time; use `-n` (and `-t 1`) to repeat a run exactly.
 - A disturbed request is counted in `requests_completed` and `bad_total`, not in `ok`,
   `err_*`, the latencies or `status_counts`: `requests_completed = ok + err_total + bad_total`.
@@ -238,9 +238,11 @@ through. HTTP/1.1 and HTTP/2; options that do not apply (HTTP/3, …) fail at st
 Faults:
 
 - `--bad-cancel RATE`: cancels the response after `--bad-cancel-after` body bytes (default:
-  random below the `content-length`, else below 16 KiB). HTTP/2: `RST_STREAM(CANCEL)`, the
-  connection carries on; HTTP/1.1: the connection is closed (RST when unread data is left)
-  and the next request connects anew.
+  random below the `content-length`, else below 16 KiB). HTTP/2: `RST_STREAM(CANCEL)`;
+  HTTP/3: `STOP_SENDING` (code 0: h3-quinn cannot set `H3_REQUEST_CANCELLED` safely yet);
+  both keep the connection for further
+  requests. HTTP/1.1: the connection is closed (RST when unread data is left) and the next
+  request connects anew.
 - Planned: `--bad-slow-read`, `--bad-slow-send`, `--bad-body`, `--bad-drop` (accepted, but fail
   at start as not implemented yet).
 

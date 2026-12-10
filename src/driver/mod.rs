@@ -271,8 +271,8 @@ impl Connection {
         match (self, action.kind) {
             (Connection::H1Raw(c), BadKind::Cancel) => c.send_cancel(config, action).await,
             (Connection::H2(c), BadKind::Cancel) => c.send_cancel(config, action).await,
-            (Connection::H3(_), _)
-            | (_, BadKind::SlowRead | BadKind::SlowSend | BadKind::Body(..) | BadKind::Drop(..)) => {
+            (Connection::H3(c), BadKind::Cancel) => c.send_cancel(config, action).await,
+            (_, BadKind::SlowRead | BadKind::SlowSend | BadKind::Body(..) | BadKind::Drop(..)) => {
                 Err(RequestError::http(format!(
                     "fault {:?} is not built for this protocol",
                     action.kind

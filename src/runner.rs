@@ -7,7 +7,7 @@ use std::time::{Duration, Instant};
 
 use futures_util::stream::{FuturesUnordered, StreamExt};
 
-use crate::bad::{BadAction, BadConfig, BadKind, BadOutcome, LanePlan};
+use crate::bad::{BadAction, BadConfig, BadKind, BadOutcome, BadSummary, LanePlan};
 use crate::driver::{
     Connection, ConnectionFactory, RequestConfig, RequestError, RequestResult, Retry,
 };
@@ -271,6 +271,7 @@ async fn run_worker_eventloop(
             worker_lane_base,
             total_lanes,
             rps_per_client,
+            bad.as_deref(),
         )
         .await;
     }
@@ -342,6 +343,7 @@ async fn run_worker_loop_h3(
     worker_lane_base: usize,
     total_lanes: usize,
     rps_per_client: Option<f64>,
+    bad: Option<&BadConfig>,
 ) -> WorkerMetrics {
     let started_at = Instant::now();
     let run_deadline = duration.map(|d| measure_starts_in.saturating_add(d));
@@ -349,9 +351,16 @@ async fn run_worker_loop_h3(
     let total_clients = (total_lanes / max_streams_per_client.max(1)).max(1);
     let worker_client_base = worker_lane_base / max_streams_per_client.max(1);
     let budget = Arc::new(AtomicU64::new(worker_budget));
+    // one plan per client (connection), numbered by its global index
+    let mut plans = bad
+        .map(|cfg| cfg.lane_plans(worker_client_base, conns.len(), 1))
+        .unwrap_or_default()
+        .into_iter();
 
     let mut actors = FuturesUnordered::new();
     for (client_idx, conn) in conns.into_iter().enumerate() {
+        let plan = plans.next();
+        let summary = bad.map(BadConfig::new_summary);
         let factory = factory.clone();
         let config = config.clone();
         let budget = budget.clone();
@@ -375,6 +384,8 @@ async fn run_worker_loop_h3(
             rps_per_client,
             budget,
             started_at,
+            plan,
+            summary,
         ));
     }
 
@@ -401,8 +412,12 @@ async fn run_h3_client_actor(
     rps_per_client: Option<f64>,
     budget: Arc<AtomicU64>,
     started_at: Instant,
+    mut plan: Option<LanePlan>,
+    summary: Option<BadSummary>,
 ) -> WorkerMetrics {
     let mut metrics = WorkerMetrics::new();
+    metrics.bad = summary.map(Box::new);
+    let good_client = plan.as_ref().is_some_and(|p| !p.is_bad());
     let sample = metrics_sample as u64;
     let mut ok_seq: u64 = 0;
     let mut retry_at = Instant::now();
@@ -493,11 +508,18 @@ async fn run_h3_client_actor(
             };
             let lane_conn = if let Some(c) = lane_conn { c } else { break };
 
+            // only measured requests are disturbed (and counted)
+            let fault = if measuring {
+                plan.as_mut().and_then(LanePlan::draw)
+            } else {
+                None
+            };
             inflight.push(run_h3_lane_once(
                 client_idx,
                 config.clone(),
                 lane_conn,
                 measuring,
+                fault,
             ));
 
             if tail_friendly {
@@ -551,8 +573,31 @@ async fn run_h3_client_actor(
         metrics.record_tls_info(done.tls_protocol.as_deref(), done.tls_cipher.as_deref());
         let done_now = Instant::now();
 
+        if let Some(kind) = done.bad {
+            // disturbed on purpose: counted apart, not as ok/err
+            metrics.requests_completed += 1;
+            let outcome = bad_outcome(kind, &done.result);
+            if let Some(summary) = metrics.bad.as_mut() {
+                summary.record(kind, outcome);
+            }
+            if done.result.is_ok() {
+                if conn.is_none() {
+                    conn = done.conn;
+                }
+            } else {
+                conn = None;
+            }
+            continue;
+        }
+        if done.measuring
+            && good_client
+            && let Some(summary) = metrics.bad.as_mut()
+        {
+            summary.record_good(done.result.is_ok());
+        }
+
         match done.result {
-            // HTTP/3 has no faults (rejected at start)
+            // counted above
             Ok(Done::Bad(..)) => {}
             Ok(Done::Response(result)) => {
                 if conn.is_none() {
@@ -601,8 +646,16 @@ async fn run_h3_lane_once(
     config: Arc<RequestConfig>,
     mut conn: Connection,
     measuring: bool,
+    bad: Option<BadAction>,
 ) -> LaneCompletion {
-    let result = conn.send_request(&config).await.map(Done::Response);
+    let result = match bad {
+        None => conn.send_request(&config).await.map(Done::Response),
+        // boxed: keeps the larger fault futures out of this one
+        Some(action) => Box::pin(conn.send_bad(&config, action))
+            .await
+            .map(Done::Bad),
+    };
+    let bad = bad.map(|action| action.kind);
     if result.is_err() {
         return LaneCompletion {
             lane_idx,
@@ -615,7 +668,7 @@ async fn run_h3_lane_once(
             tls_cipher: None,
             // HTTP/3 sends nothing again
             retries: 0,
-            bad: None,
+            bad,
         };
     }
     LaneCompletion {
@@ -628,7 +681,7 @@ async fn run_h3_lane_once(
         tls_protocol: None,
         tls_cipher: None,
         retries: 0,
-        bad: None,
+        bad,
     }
 }
 
@@ -686,6 +739,27 @@ fn merge_worker_metrics(into: &mut WorkerMetrics, mut from: WorkerMetrics) {
     }
     if into.tls_cipher.is_none() {
         into.tls_cipher = from.tls_cipher.take();
+    }
+    if let Some(from) = from.bad.take() {
+        match into.bad.as_mut() {
+            Some(into) => into.add(&from),
+            None => into.bad = Some(from),
+        }
+    }
+}
+
+/// How a request with a fault ended, for its counters.
+fn bad_outcome(
+    kind: BadKind,
+    result: &Result<Done, RequestError>,
+) -> Result<BadOutcome, ErrorClass> {
+    match result {
+        Ok(Done::Bad(outcome)) => Ok(*outcome),
+        Ok(Done::Response(..)) => Ok(BadOutcome::Completed),
+        Err(e) => {
+            tracing::debug!("Unexpected end of a {kind:?} request: {e}");
+            Err(e.class)
+        }
     }
 }
 
@@ -977,14 +1051,7 @@ async fn run_worker_loop(
         if let Some(kind) = done.bad {
             // disturbed on purpose: counted apart, not as ok/err
             worker_metrics.requests_completed += 1;
-            let outcome = match &done.result {
-                Ok(Done::Bad(outcome)) => Ok(*outcome),
-                Ok(Done::Response(..)) => Ok(BadOutcome::Completed),
-                Err(e) => {
-                    tracing::debug!("Unexpected end of a {kind:?} request: {e}");
-                    Err(e.class)
-                }
-            };
+            let outcome = bad_outcome(kind, &done.result);
             if let Some(summary) = worker_metrics.bad.as_mut() {
                 summary.record(kind, outcome);
             }

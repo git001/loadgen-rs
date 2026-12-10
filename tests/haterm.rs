@@ -436,3 +436,25 @@ fn same_seed_disturbs_the_same_requests() {
     assert_eq!(sent(&a), sent(&b), "{a:?} {b:?}");
     assert_eq!(a.ok, b.ok);
 }
+
+#[test]
+fn h3_cancel_stops_the_stream_and_keeps_the_connection() {
+    let Some(ht) = Haterm::start(None, None) else {
+        return;
+    };
+    let r = run(
+        json!({"url": ht.tls_url("s=256k"), "protocol": "h3", "insecure": true}),
+        json!({"requests": 400, "clients": 4, "max_streams": 8, "seed": 3,
+               "bad_share": 0.5, "bad_cancel": 0.3}),
+    );
+    let bad = assert_bad_run_consistent(&r);
+    let cancel = bad.bad.cancel.as_ref().expect("cancel counters");
+    assert!(cancel.sent > 0, "{r:?}");
+    assert_eq!(cancel.unexpected, 0, "{r:?}");
+    assert!(bad.good.requests > 0, "{r:?}");
+    assert_eq!(r.err_total, 0, "the other streams go on: {r:?}");
+    assert_eq!(
+        r.connect_v4_count, 4,
+        "STOP_SENDING keeps the connection: {r:?}"
+    );
+}
