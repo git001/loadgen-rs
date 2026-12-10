@@ -218,21 +218,28 @@ impl Cli {
 /// Parse a duration string like "10s", "1m", "500ms", or bare number (seconds).
 pub fn parse_duration(s: &str) -> Result<Duration, String> {
     let s = s.trim();
-    if let Some(ms) = s.strip_suffix("ms") {
-        let val: u64 = ms.parse().map_err(|e| format!("Invalid duration: {e}"))?;
-        Ok(Duration::from_millis(val))
+    let (number, unit_secs) = if let Some(ms) = s.strip_suffix("ms") {
+        (ms, 0.001)
     } else if let Some(m) = s.strip_suffix('m') {
-        // Check it's not "ms" (already handled)
-        let val: f64 = m.parse().map_err(|e| format!("Invalid duration: {e}"))?;
-        Ok(Duration::from_secs_f64(val * 60.0))
+        (m, 60.0)
     } else if let Some(secs) = s.strip_suffix('s') {
-        let val: f64 = secs.parse().map_err(|e| format!("Invalid duration: {e}"))?;
-        Ok(Duration::from_secs_f64(val))
+        (secs, 1.0)
     } else {
         // Bare number = seconds
-        let val: f64 = s.parse().map_err(|e| format!("Invalid duration: {e}"))?;
-        Ok(Duration::from_secs_f64(val))
-    }
+        (s, 1.0)
+    };
+    let val: f64 = number
+        .trim()
+        .parse()
+        .map_err(|e| format!("Invalid duration '{s}': {e}"))?;
+    duration_from_secs_f64(val * unit_secs).map_err(|e| format!("Invalid duration '{s}': {e}"))
+}
+
+/// Seconds as `f64` to a `Duration`, for the CLI, the JSON config and the FFI.
+/// Rejects what `Duration::from_secs_f64` would panic on: negative, NaN,
+/// infinite or too large values.
+pub fn duration_from_secs_f64(secs: f64) -> Result<Duration, String> {
+    Duration::try_from_secs_f64(secs).map_err(|e| e.to_string())
 }
 
 fn parse_metrics_sample(s: &str) -> Result<u32, String> {
@@ -257,6 +264,30 @@ mod tests {
         assert_eq!(parse_duration("1m").unwrap(), Duration::from_secs(60));
         assert_eq!(parse_duration("30").unwrap(), Duration::from_secs(30));
         assert_eq!(parse_duration("1.5s").unwrap(), Duration::from_millis(1500));
+        assert_eq!(parse_duration("0.5ms").unwrap(), Duration::from_micros(500));
+        assert_eq!(parse_duration(" 2m ").unwrap(), Duration::from_secs(120));
+        assert_eq!(parse_duration("0").unwrap(), Duration::ZERO);
+        // used to panic in Duration::from_secs_f64
+        for bad in [
+            "-1s", "-1", "-5ms", "NaN", "nans", "inf", "infm", "1e30s", "", "s", "abc",
+        ] {
+            assert!(parse_duration(bad).is_err(), "{bad:?} must be rejected");
+        }
+    }
+
+    #[test]
+    fn test_duration_from_secs_f64() {
+        assert_eq!(
+            duration_from_secs_f64(1.5).unwrap(),
+            Duration::from_millis(1500)
+        );
+        assert_eq!(duration_from_secs_f64(0.0).unwrap(), Duration::ZERO);
+        for bad in [-0.1, f64::NAN, f64::INFINITY, f64::NEG_INFINITY, 1e30] {
+            assert!(
+                duration_from_secs_f64(bad).is_err(),
+                "{bad} must be rejected"
+            );
+        }
     }
 
     #[test]

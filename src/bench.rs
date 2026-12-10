@@ -258,10 +258,8 @@ fn parse_headers(headers: &[BenchHeader]) -> Result<Vec<(HeaderName, HeaderValue
 }
 
 fn duration_from_secs(field: &str, value: f64) -> Result<Duration> {
-    if !value.is_finite() || value < 0.0 {
-        anyhow::bail!("{field} must be a finite number >= 0");
-    }
-    Ok(Duration::from_secs_f64(value))
+    crate::cli::duration_from_secs_f64(value)
+        .map_err(|e| anyhow::anyhow!("{field} must be a finite number >= 0 ({e})"))
 }
 
 fn build_factory(

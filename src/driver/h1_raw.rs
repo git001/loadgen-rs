@@ -12,7 +12,7 @@ use tokio_rustls::client::TlsStream;
 
 use super::{
     BODY_LONG_H1_EXCESS, ConnectOptions, Exchange, IpVersion, RequestConfig, RequestError,
-    RequestResult, Retry, SLOW_READ_TCP_RCVBUF, TlsInfo, fault_not_built,
+    RequestResult, Retry, SLOW_READ_TCP_RCVBUF, TlsInfo, classify_io_error, fault_not_built,
     maybe_enable_tcp_quickack, set_linger_zero, tls_info_from_rustls_conn,
 };
 use crate::bad::{
@@ -1179,29 +1179,6 @@ fn find_headers_end(buf: &[u8]) -> Option<usize> {
 
 fn find_crlf(buf: &[u8]) -> Option<usize> {
     buf.windows(2).position(|w| w == b"\r\n")
-}
-
-fn classify_io_error(e: std::io::Error) -> RequestError {
-    match e.kind() {
-        std::io::ErrorKind::ConnectionRefused
-        | std::io::ErrorKind::ConnectionAborted
-        | std::io::ErrorKind::ConnectionReset
-        | std::io::ErrorKind::NotConnected
-        | std::io::ErrorKind::AddrNotAvailable
-        | std::io::ErrorKind::HostUnreachable
-        | std::io::ErrorKind::NetworkUnreachable => RequestError::connect(e.to_string()),
-        std::io::ErrorKind::TimedOut | std::io::ErrorKind::WouldBlock => {
-            RequestError::timeout(e.to_string())
-        }
-        _ => {
-            let msg = e.to_string().to_lowercase();
-            if msg.contains("tls") || msg.contains("certificate") || msg.contains("ssl") {
-                RequestError::tls(e.to_string())
-            } else {
-                RequestError::http(e.to_string())
-            }
-        }
-    }
 }
 
 #[cfg(test)]

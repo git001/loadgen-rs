@@ -317,7 +317,7 @@ impl H3QuinnConnection {
         let mut finish = true;
         let body_mode = match fault.kind {
             BadKind::Body(mode) => Some(mode),
-            _ => None,
+            BadKind::Cancel | BadKind::SlowRead | BadKind::SlowSend | BadKind::Drop(_) => None,
         };
         if let Some(mode) = body_mode {
             let body = request_body.take().unwrap_or_default();

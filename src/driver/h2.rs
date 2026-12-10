@@ -15,7 +15,7 @@ use crate::bad::{
 
 use super::{
     BODY_LONG_EXTRA, ConnectOptions, Exchange, IpVersion, RawSocket, RequestConfig, RequestError,
-    RequestResult, Retry, SLOW_READ_STREAM_WINDOW, TlsInfo, fault_not_built,
+    RequestResult, Retry, SLOW_READ_STREAM_WINDOW, TlsInfo, classify_io_error, fault_not_built,
     maybe_enable_tcp_quickack, raw_socket, set_linger_zero_raw, tls_info_from_rustls_conn,
 };
 
@@ -701,22 +701,6 @@ fn classify_h2_error<E: std::fmt::Display>(e: E) -> RequestError {
         RequestError::connect(msg)
     } else {
         RequestError::http(msg)
-    }
-}
-
-fn classify_io_error(e: std::io::Error) -> RequestError {
-    match e.kind() {
-        std::io::ErrorKind::ConnectionRefused
-        | std::io::ErrorKind::ConnectionAborted
-        | std::io::ErrorKind::ConnectionReset
-        | std::io::ErrorKind::NotConnected
-        | std::io::ErrorKind::AddrNotAvailable
-        | std::io::ErrorKind::HostUnreachable
-        | std::io::ErrorKind::NetworkUnreachable => RequestError::connect(e.to_string()),
-        std::io::ErrorKind::TimedOut | std::io::ErrorKind::WouldBlock => {
-            RequestError::timeout(e.to_string())
-        }
-        _ => RequestError::http(e.to_string()),
     }
 }
 

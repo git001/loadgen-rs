@@ -237,14 +237,28 @@ fn parse_step_session_config(config_json: *const c_char) -> Result<StepSessionCo
     let config: StepSessionConfig = serde_json::from_value(value)
         .map_err(|e| format!("session_config_json parse failed: {e}"))?;
 
-    if !config.connect_timeout_s.is_finite() || config.connect_timeout_s <= 0.0 {
-        return Err("session_config.connect_timeout_s must be > 0".to_string());
-    }
-    if !config.request_timeout_s.is_finite() || config.request_timeout_s <= 0.0 {
-        return Err("session_config.request_timeout_s must be > 0".to_string());
+    for (field, value) in [
+        ("connect_timeout_s", config.connect_timeout_s),
+        ("request_timeout_s", config.request_timeout_s),
+    ] {
+        session_timeout(field, value)?;
     }
 
     Ok(config)
+}
+
+/// A session timeout in seconds: finite, > 0 and small enough for `Duration`.
+fn session_timeout(field: &str, secs: f64) -> Result<Duration, String> {
+    match loadgen_rs::cli::duration_from_secs_f64(secs) {
+        Ok(d) => {
+            if d.is_zero() {
+                Err(format!("session_config.{field} must be > 0"))
+            } else {
+                Ok(d)
+            }
+        }
+        Err(e) => Err(format!("session_config.{field} must be > 0 ({e})")),
+    }
 }
 
 fn parse_step_request(step_request_json: *const c_char) -> Result<StepRequest, String> {
@@ -311,8 +325,14 @@ fn build_client(
 ) -> Result<Client, String> {
     let mut builder = reqwest::Client::builder()
         .tls_danger_accept_invalid_certs(config.insecure)
-        .connect_timeout(Duration::from_secs_f64(config.connect_timeout_s))
-        .timeout(Duration::from_secs_f64(config.request_timeout_s))
+        .connect_timeout(session_timeout(
+            "connect_timeout_s",
+            config.connect_timeout_s,
+        )?)
+        .timeout(session_timeout(
+            "request_timeout_s",
+            config.request_timeout_s,
+        )?)
         .redirect(redirect_policy(policy));
 
     builder = apply_protocol(builder, config.protocol)?;

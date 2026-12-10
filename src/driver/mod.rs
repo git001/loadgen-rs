@@ -148,6 +148,52 @@ pub const BODY_LONG_EXTRA: &[u8] = b"BAD-BODY-EXCESS!";
 /// next request: a line a server can only reject (400) or close on.
 pub const BODY_LONG_H1_EXCESS: &[u8] = b"BAD-BODY-EXCESS\r\n\r\n";
 
+/// Error class of an I/O error from a TCP connect, a TLS stream or a raw
+/// socket read/write (H1 and H2 drivers). TLS errors from tokio-rustls come as
+/// `io::Error` of kind `InvalidData`; they are recognised by text.
+#[cold]
+pub(crate) fn classify_io_error(e: std::io::Error) -> RequestError {
+    use std::io::ErrorKind;
+    match e.kind() {
+        ErrorKind::ConnectionRefused
+        | ErrorKind::ConnectionAborted
+        | ErrorKind::ConnectionReset
+        | ErrorKind::NotConnected
+        | ErrorKind::AddrInUse
+        | ErrorKind::AddrNotAvailable
+        | ErrorKind::HostUnreachable
+        | ErrorKind::NetworkUnreachable
+        | ErrorKind::NetworkDown => RequestError::connect(e.to_string()),
+        ErrorKind::TimedOut | ErrorKind::WouldBlock => RequestError::timeout(e.to_string()),
+        // the server closed or broke the stream mid-exchange
+        ErrorKind::UnexpectedEof
+        | ErrorKind::BrokenPipe
+        | ErrorKind::WriteZero
+        | ErrorKind::Interrupted => RequestError::http(e.to_string()),
+        // tokio-rustls wraps rustls errors (alerts, certificates) as InvalidData
+        ErrorKind::InvalidData | ErrorKind::InvalidInput | ErrorKind::Other => {
+            tls_or_http_by_text(e)
+        }
+        // ErrorKind is #[non_exhaustive]: the compiler demands an arm for
+        // kinds not listed above (file system, memory, future kinds). None of
+        // them comes from a socket in practice; same text check as above.
+        unlisted => {
+            tracing::debug!("I/O error of unlisted kind {unlisted:?}: {e}");
+            tls_or_http_by_text(e)
+        }
+    }
+}
+
+#[cold]
+fn tls_or_http_by_text(e: std::io::Error) -> RequestError {
+    let msg = e.to_string().to_lowercase();
+    if msg.contains("tls") || msg.contains("certificate") || msg.contains("ssl") {
+        RequestError::tls(e.to_string())
+    } else {
+        RequestError::http(e.to_string())
+    }
+}
+
 /// `--bad-drop-mode reset`: closing the socket then sends RST, not FIN.
 pub fn set_linger_zero(tcp: &TcpStream) {
     linger_zero(socket2::SockRef::from(tcp));
@@ -291,7 +337,8 @@ impl Connection {
         match self {
             Connection::H2(c) => Some(Connection::H2(c.clone())),
             Connection::H3(c) => c.clone_stream_handle().map(Connection::H3),
-            _ => None,
+            // H1: one request per connection, no streams to share
+            Connection::H1Raw(_) => None,
         }
     }
 
@@ -475,5 +522,55 @@ impl ConnectionFactory {
             ConnectionFactory::H2(f) => f.connect(options).await.map(Connection::H2),
             ConnectionFactory::H3(f) => f.connect(options).await.map(Connection::H3),
         }
+    }
+}
+
+#[cfg(test)]
+mod classify_tests {
+    use super::classify_io_error;
+    use crate::metrics::ErrorClass;
+    use std::io::{Error, ErrorKind};
+
+    #[test]
+    fn io_errors_are_classified() {
+        let class = |kind, msg: &str| match classify_io_error(Error::new(kind, msg)).class {
+            ErrorClass::Connect => "connect",
+            ErrorClass::Tls => "tls",
+            ErrorClass::Timeout => "timeout",
+            ErrorClass::Http => "http",
+        };
+        for kind in [
+            ErrorKind::ConnectionRefused,
+            ErrorKind::ConnectionAborted,
+            ErrorKind::ConnectionReset,
+            ErrorKind::NotConnected,
+            ErrorKind::AddrNotAvailable,
+            ErrorKind::HostUnreachable,
+            ErrorKind::NetworkUnreachable,
+        ] {
+            assert_eq!(class(kind, "x"), "connect", "{kind:?}");
+        }
+        assert_eq!(class(ErrorKind::AddrInUse, "x"), "connect");
+        assert_eq!(class(ErrorKind::NetworkDown, "x"), "connect");
+        assert_eq!(class(ErrorKind::BrokenPipe, "x"), "http");
+        assert_eq!(class(ErrorKind::Other, "tls handshake eof"), "tls");
+        assert_eq!(class(ErrorKind::NotFound, "x"), "http");
+        assert_eq!(class(ErrorKind::TimedOut, "x"), "timeout");
+        assert_eq!(class(ErrorKind::WouldBlock, "x"), "timeout");
+        assert_eq!(
+            class(
+                ErrorKind::InvalidData,
+                "received fatal alert: HandshakeFailure (TLS)"
+            ),
+            "tls"
+        );
+        assert_eq!(
+            class(
+                ErrorKind::InvalidData,
+                "invalid peer certificate: UnknownIssuer"
+            ),
+            "tls"
+        );
+        assert_eq!(class(ErrorKind::UnexpectedEof, "early eof"), "http");
     }
 }
