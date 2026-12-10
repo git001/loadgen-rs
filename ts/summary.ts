@@ -40,7 +40,9 @@ export function printK6LikeSummary(
   const dataRecvRate = elapsed > 0 ? report.bytes_in / elapsed : 0;
   const dataSendRate = elapsed > 0 ? report.bytes_out / elapsed : 0;
 
-  const statusChecksPassed = options.statusChecksPassed ?? report.ok;
+  // ok counts every complete response, 4xx/5xx too: the check is status == 200
+  const statusChecksPassed = options.statusChecksPassed ??
+    report.status_counts?.["200"] ?? 0;
   const statusChecksTotal = options.statusChecksTotal ??
     report.requests_completed;
   const statusCheckLabel = options.statusCheckLabel ?? "status == 200";
@@ -50,7 +52,9 @@ export function printK6LikeSummary(
     ? statusChecksTotal
     : 0;
 
-  const failed = report.err_total;
+  // as k6's http_req_failed: transport errors and statuses outside 200-399
+  const failed = report.err_total + (report.status_4xx ?? 0) +
+    (report.status_5xx ?? 0);
   const failedPct = statusChecksTotal > 0 ? failed / statusChecksTotal : 0;
 
   console.log("");

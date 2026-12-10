@@ -196,6 +196,8 @@ pub struct RunReport {
     // Counters
     pub requests_started: u64,
     pub requests_completed: u64,
+    /// Requests that got a complete response, whatever its status, as
+    /// h2load's "succeeded". Successful ones (2xx): `status_2xx`.
     pub ok: u64,
     pub err_total: u64,
     pub status_counts: BTreeMap<u16, u64>,

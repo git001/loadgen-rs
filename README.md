@@ -265,6 +265,11 @@ One JSON line per run. All fields from `RunReport`:
 }
 ```
 
+`ok` counts requests that got a complete response, whatever its status, as h2load's
+"succeeded" does: a 503 is `ok`, not an error. Errors (`err_*`) are transport failures
+(connect, TLS, timeout, protocol). For successful responses use `status_2xx` (and
+`status_counts`); the summary notes how many `ok` responses have status 4xx/5xx.
+
 Latency, TTFB and connect histograms hold values up to 1 hour; larger values are recorded as
 1 hour and counted in `hist_clamped` (then `*_max_us` is a lower bound).
 

@@ -153,6 +153,12 @@ pub fn print_summary(report: &RunReport) {
         "Requests:         {} completed ({} ok, {} errors)",
         report.requests_completed, report.ok, report.err_total
     );
+    let client_server_errors = report.status_4xx + report.status_5xx;
+    if client_server_errors > 0 {
+        println!(
+            "                  {client_server_errors} of the ok have status 4xx/5xx (ok = complete response, as h2load)"
+        );
+    }
     println!("RPS (completed):  {:.2}", report.rps);
     println!("RPS (started):    {:.2}", report.started_rps);
     if let Some(target) = report.rps_target {
