@@ -30,6 +30,8 @@ export interface BenchConfig {
   bad_slow_read?: number;
   bad_slow_read_for_s?: number;
   bad_slow_read_mode?: "pause" | "stall";
+  bad_body?: number;
+  bad_body_mode?: "short" | "long" | "abort" | "early-end";
   rps?: number;
   insecure?: boolean;
   tls_ciphers?: string;

@@ -8,12 +8,12 @@ use rustls::pki_types::ServerName;
 use tokio::net::{TcpSocket, TcpStream};
 use tokio_rustls::TlsConnector;
 
-use crate::bad::{BadAction, BadKind, BadOutcome, SlowReadMode};
+use crate::bad::{BadAction, BadKind, BadOutcome, BodyMode, SlowReadMode};
 
 use super::{
-    ConnectOptions, Exchange, IpVersion, RequestConfig, RequestError, RequestResult, Retry,
-    SLOW_READ_STREAM_WINDOW, TlsInfo, fault_not_built, maybe_enable_tcp_quickack,
-    tls_info_from_rustls_conn,
+    BODY_LONG_EXTRA, ConnectOptions, Exchange, IpVersion, RequestConfig, RequestError,
+    RequestResult, Retry, SLOW_READ_STREAM_WINDOW, TlsInfo, fault_not_built,
+    maybe_enable_tcp_quickack, tls_info_from_rustls_conn,
 };
 
 trait IoStream: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send {}
@@ -196,6 +196,74 @@ impl H2Connection {
                 bytes_in,
                 bytes_out,
             }))
+        };
+
+        tokio::time::timeout(config.request_timeout, fut)
+            .await
+            .map_err(|_| RequestError::timeout("Request timed out"))?
+    }
+}
+
+impl H2Connection {
+    /// `--bad-body`: a request with a wrong body (its own function, called
+    /// through a boxed dyn future, see `Connection::send_request`); the
+    /// connection carries on:
+    ///
+    /// - `short`: `content-length` one byte more than the body, which is
+    ///   sent without END_STREAM; the server should give up after its
+    ///   deadline (408 or `RST_STREAM`).
+    /// - `long`: `BODY_LONG_EXTRA` more bytes than `content-length`
+    ///   (malformed, RFC 9113 8.1.1): 400 or `RST_STREAM(PROTOCOL_ERROR)`.
+    /// - `abort`: half the body, then `RST_STREAM(CANCEL)`.
+    /// - `early-end`: half the body with END_STREAM (malformed): as `long`.
+    pub async fn send_body_fault(
+        &mut self,
+        config: &RequestConfig,
+        mode: BodyMode,
+    ) -> Result<BadOutcome, RequestError> {
+        self.prepare_request_template(config);
+        let body = self.request_body.clone().unwrap_or_default();
+        let len = body.len() as u64;
+        let (announced, data, end_stream) = match mode {
+            BodyMode::Short => (len + 1, body, false),
+            BodyMode::Long => {
+                let mut data = Vec::with_capacity(body.len() + BODY_LONG_EXTRA.len());
+                data.extend_from_slice(&body);
+                data.extend_from_slice(BODY_LONG_EXTRA);
+                (len, bytes::Bytes::from(data), true)
+            }
+            BodyMode::Abort => (len, body.slice(..body.len() / 2), false),
+            BodyMode::EarlyEnd => (len, body.slice(..body.len() / 2), true),
+        };
+        let mut request = self
+            .request_template
+            .clone()
+            .expect("h2 request template should be prepared");
+        request.headers_mut().insert(
+            http::header::CONTENT_LENGTH,
+            http::HeaderValue::from(announced),
+        );
+
+        let fut = async {
+            let (response_fut, mut send_stream) = self
+                .sender
+                .send_request(request, false)
+                .map_err(classify_h2_open_error)?;
+            if let Err(e) = send_stream.send_data(data, end_stream) {
+                tracing::debug!("wrong body ended by the server: {e}");
+                return Ok(BadOutcome::EndedByServer);
+            }
+            if mode == BodyMode::Abort {
+                send_stream.send_reset(h2::Reason::CANCEL);
+                return Ok(BadOutcome::Done);
+            }
+            match response_fut.await {
+                Ok(response) => Ok(BadOutcome::Answered(response.status().as_u16())),
+                Err(e) => {
+                    tracing::debug!("wrong body ended by the server: {e}");
+                    Ok(BadOutcome::EndedByServer)
+                }
+            }
         };
 
         tokio::time::timeout(config.request_timeout, fut)

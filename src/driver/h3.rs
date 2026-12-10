@@ -4,13 +4,13 @@ use std::time::{Duration, Instant};
 
 use bytes::Buf;
 
-use crate::bad::{BadAction, BadKind, BadOutcome, SlowReadMode};
+use crate::bad::{BadAction, BadKind, BadOutcome, BodyMode, SlowReadMode};
 use crate::metrics::ErrorClass;
 use crate::tls;
 
 use super::{
-    ConnectOptions, IpVersion, RequestConfig, RequestError, RequestResult, SLOW_READ_STREAM_WINDOW,
-    TlsInfo, fault_not_built,
+    BODY_LONG_EXTRA, ConnectOptions, IpVersion, RequestConfig, RequestError, RequestResult,
+    SLOW_READ_STREAM_WINDOW, TlsInfo, fault_not_built,
 };
 
 /// UDP socket buffer size asked for QUIC (send and receive).
@@ -262,42 +262,94 @@ impl H3QuinnConnection {
             .map_err(|_| RequestError::timeout("Request timed out"))?
     }
 
-    /// A request with a fault (`--bad-<name>`): sent as `send_request`
-    /// does, then on in `fault_after_head`. A function of its own (called
-    /// through a boxed dyn future, see `Connection::send_request`), so that
-    /// the future of `send_request` keeps its size: hooks in it made it
-    /// some 300 B larger, -4 % rps on HTTP/3.
+    /// A request with a fault (`--bad-<name>`). A function of its own
+    /// (called through a boxed dyn future, see `Connection::send_request`),
+    /// so that the future of `send_request` keeps its size: hooks in it
+    /// made it some 300 B larger, -4 % rps on HTTP/3.
+    ///
+    /// `--bad-body` changes what is sent (then the response's status is the
+    /// outcome; the connection carries on):
+    /// - `short`: `content-length` one byte more than the body, the stream
+    ///   is not finished; the server should give up after its deadline.
+    /// - `long`: `BODY_LONG_EXTRA` more bytes than `content-length`
+    ///   (malformed, RFC 9114 4.1.2): 400 or a stream error.
+    /// - `abort`: half the body, then `RESET_STREAM(H3_REQUEST_CANCELLED)`.
+    /// - `early-end`: half the body, then the stream is finished: as `long`.
+    ///
+    /// The other faults act after the response head, in `fault_after_head`.
     pub async fn send_fault(
         &mut self,
         config: &RequestConfig,
         fault: BadAction,
     ) -> Result<BadOutcome, RequestError> {
         self.prepare_request_template(config);
-        let request = self
+        let mut request = self
             .request_template
             .clone()
             .expect("h3 request template should be prepared");
-        let request_body = self.request_body.clone();
+        let mut request_body = self.request_body.clone();
+        let mut finish = true;
+        let body_mode = match fault.kind {
+            BadKind::Body(mode) => Some(mode),
+            _ => None,
+        };
+        if let Some(mode) = body_mode {
+            let body = request_body.take().unwrap_or_default();
+            let len = body.len() as u64;
+            let (announced, data, finished) = match mode {
+                BodyMode::Short => (len + 1, body, false),
+                BodyMode::Long => {
+                    let mut data = Vec::with_capacity(body.len() + BODY_LONG_EXTRA.len());
+                    data.extend_from_slice(&body);
+                    data.extend_from_slice(BODY_LONG_EXTRA);
+                    (len, bytes::Bytes::from(data), true)
+                }
+                BodyMode::Abort => (len, body.slice(..body.len() / 2), false),
+                BodyMode::EarlyEnd => (len, body.slice(..body.len() / 2), true),
+            };
+            request.headers_mut().insert(
+                http::header::CONTENT_LENGTH,
+                http::HeaderValue::from(announced),
+            );
+            request_body = Some(data);
+            finish = finished;
+        }
+        // with a wrong body, the server ending the stream is the expected
+        // way: counted as such, not as an error
+        let ended = |e: &dyn std::fmt::Display, what: &str| {
+            if body_mode.is_some() {
+                tracing::debug!("wrong body ended by the server: {e}");
+                Ok(BadOutcome::EndedByServer)
+            } else {
+                Err(RequestError::http(format!("H3 {what} failed: {e}")))
+            }
+        };
+
         let fut = async {
             let mut stream = self
                 .send_request
                 .send_request(request)
                 .await
                 .map_err(|e| RequestError::http(format!("H3 send failed: {e}")))?;
-            if let Some(body) = request_body {
-                stream
-                    .send_data(body)
-                    .await
-                    .map_err(|e| RequestError::http(format!("H3 body send failed: {e}")))?;
+            if let Some(body) = request_body
+                && let Err(e) = stream.send_data(body).await
+            {
+                return ended(&e, "body send");
             }
-            stream
-                .finish()
-                .await
-                .map_err(|e| RequestError::http(format!("H3 finish failed: {e}")))?;
-            let response = stream
-                .recv_response()
-                .await
-                .map_err(|e| RequestError::http(format!("H3 recv response failed: {e}")))?;
+            if body_mode == Some(BodyMode::Abort) {
+                stream.stop_stream(h3::error::Code::H3_REQUEST_CANCELLED);
+                return Ok(BadOutcome::Done);
+            }
+            if finish && let Err(e) = stream.finish().await {
+                return ended(&e, "finish");
+            }
+            let response = match stream.recv_response().await {
+                Ok(response) => response,
+                Err(e) => return ended(&e, "recv response"),
+            };
+            if body_mode.is_some() {
+                return Ok(BadOutcome::Answered(response.status().as_u16()));
+            }
             fault_after_head(stream, content_length(&response), fault).await
         };
         tokio::time::timeout(config.request_timeout, fut)

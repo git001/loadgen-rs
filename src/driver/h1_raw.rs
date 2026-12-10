@@ -11,11 +11,11 @@ use tokio_rustls::TlsConnector;
 use tokio_rustls::client::TlsStream;
 
 use super::{
-    ConnectOptions, Exchange, IpVersion, RequestConfig, RequestError, RequestResult, Retry,
-    SLOW_READ_TCP_RCVBUF, TlsInfo, fault_not_built, maybe_enable_tcp_quickack,
-    tls_info_from_rustls_conn,
+    BODY_LONG_H1_EXCESS, ConnectOptions, Exchange, IpVersion, RequestConfig, RequestError,
+    RequestResult, Retry, SLOW_READ_TCP_RCVBUF, TlsInfo, fault_not_built,
+    maybe_enable_tcp_quickack, tls_info_from_rustls_conn,
 };
-use crate::bad::{BadAction, BadKind, BadOutcome, SlowReadMode};
+use crate::bad::{BadAction, BadKind, BadOutcome, BodyMode, SlowReadMode};
 use crate::metrics::ErrorClass;
 
 #[derive(Debug)]
@@ -289,6 +289,89 @@ impl H1RawConnection {
             }
             kind => Err(fault_not_built(kind)),
         }
+    }
+
+    /// `--bad-body`: a request with a wrong body (its own function, called
+    /// through a boxed dyn future, see `Connection::send_request`):
+    ///
+    /// - `short`: `content-length` one byte more than the body sent; the
+    ///   server should give up after its deadline (408 or close).
+    /// - `long`: the body, then `BODY_LONG_H1_EXCESS`, which HTTP/1.1 reads
+    ///   as the next request: after the response to the request, the
+    ///   server should answer it with 400 or close.
+    /// - `abort`: half the body, then the connection is closed.
+    ///
+    /// The connection is closed after it in any case.
+    pub async fn send_body_fault(
+        &mut self,
+        config: &RequestConfig,
+        mode: BodyMode,
+    ) -> Result<BadOutcome, RequestError> {
+        let start = Instant::now();
+        let body = config.body.clone().unwrap_or_default();
+        let len = body.len() as u64;
+        let (announced, sent, excess): (u64, &[u8], &[u8]) = match mode {
+            BodyMode::Short => (len + 1, &body, b""),
+            BodyMode::Long => (len, &body, BODY_LONG_H1_EXCESS),
+            BodyMode::Abort => (len, &body[..body.len() / 2], b""),
+            BodyMode::EarlyEnd => return Err(fault_not_built(BadKind::Body(mode))),
+        };
+        let mut request =
+            build_head_with_length(config, &self.authority, &self.path_query, announced);
+        request.extend_from_slice(sent);
+        request.extend_from_slice(excess);
+
+        let fut = async {
+            let stream = self
+                .stream
+                .as_mut()
+                .ok_or_else(|| RequestError::connect("raw h1 stream not connected"))?;
+            stream
+                .write_all(&request)
+                .await
+                .map_err(classify_io_error)?;
+            stream.flush().await.map_err(classify_io_error)?;
+            if mode == BodyMode::Abort {
+                return Ok(BadOutcome::Done);
+            }
+            let head = match self.read_response_head(start).await {
+                Ok(head) => head,
+                // closed or reset without an answer
+                Err(e) if matches!(e.class, ErrorClass::Connect) => {
+                    return Ok(BadOutcome::EndedByServer);
+                }
+                Err(e) => return Err(e),
+            };
+            if mode == BodyMode::Short || head.status >= 400 {
+                return Ok(BadOutcome::Answered(head.status));
+            }
+            // long, answered: then the excess, read as the next request
+            let body_ended = if has_no_body(config, head.status) {
+                false
+            } else if let Some(len) = head.content_length {
+                self.skip_body_bytes(len).await?
+            } else if head.chunked {
+                !self.read_chunked_upto(u64::MAX).await?
+            } else {
+                // a body to EOF: the server closes after it
+                return Ok(BadOutcome::EndedByServer);
+            };
+            if body_ended || head.close {
+                return Ok(BadOutcome::EndedByServer);
+            }
+            match self.read_response_head(start).await {
+                Ok(next) => Ok(BadOutcome::Answered(next.status)),
+                Err(e) if matches!(e.class, ErrorClass::Connect) => Ok(BadOutcome::EndedByServer),
+                Err(e) => Err(e),
+            }
+        };
+
+        let result = tokio::time::timeout(config.request_timeout, fut)
+            .await
+            .map_err(|_| RequestError::timeout("Request timed out"));
+        // the connection's state is unclear after a wrong body
+        self.close();
+        result?
     }
 
     /// Waits, without reading, until the server closes the connection (FIN
@@ -853,6 +936,42 @@ fn build_request_head(config: &RequestConfig, authority: &str, path_query: &str)
     }
 
     out.extend_from_slice(b"\r\n");
+    out
+}
+
+/// A request head like `build_request_head`, with this `content-length`
+/// (a `Content-Length` of the configured headers is left out).
+fn build_head_with_length(
+    config: &RequestConfig,
+    authority: &str,
+    path_query: &str,
+    content_length: u64,
+) -> Vec<u8> {
+    let mut out = Vec::with_capacity(512 + config.headers.len() * 48);
+    out.extend_from_slice(config.method.as_str().as_bytes());
+    out.extend_from_slice(b" ");
+    out.extend_from_slice(path_query.as_bytes());
+    out.extend_from_slice(b" HTTP/1.1\r\n");
+    let mut has_host = false;
+    for (name, value) in &config.headers {
+        let n = name.as_str();
+        if n.eq_ignore_ascii_case("content-length") {
+            continue;
+        }
+        has_host |= n.eq_ignore_ascii_case("host");
+        out.extend_from_slice(n.as_bytes());
+        out.extend_from_slice(b": ");
+        out.extend_from_slice(value.as_bytes());
+        out.extend_from_slice(b"\r\n");
+    }
+    if !has_host {
+        out.extend_from_slice(b"Host: ");
+        out.extend_from_slice(authority.as_bytes());
+        out.extend_from_slice(b"\r\n");
+    }
+    out.extend_from_slice(b"Content-Length: ");
+    out.extend_from_slice(content_length.to_string().as_bytes());
+    out.extend_from_slice(b"\r\n\r\n");
     out
 }
 

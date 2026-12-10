@@ -216,6 +216,16 @@ impl BadKind {
         }
     }
 
+    /// Prefix of its `unexpected_reasons` keys: the name, with the mode
+    /// for `body` and `drop` (e.g. `body.short`).
+    fn reason_prefix(self) -> String {
+        match self {
+            BadKind::Body(mode) => format!("body.{}", mode.key()),
+            BadKind::Drop(mode) => format!("drop.{}", mode.key()),
+            kind => kind.key().to_string(),
+        }
+    }
+
     fn option(self) -> &'static str {
         match self {
             BadKind::Cancel => "--bad-cancel",
@@ -230,15 +240,15 @@ impl BadKind {
     /// Faults built for HTTP/3 too.
     fn on_h3(self) -> bool {
         match self {
-            BadKind::Cancel | BadKind::SlowRead => true,
-            BadKind::SlowSend | BadKind::Body(..) | BadKind::Drop(..) => false,
+            BadKind::Cancel | BadKind::SlowRead | BadKind::Body(..) => true,
+            BadKind::SlowSend | BadKind::Drop(..) => false,
         }
     }
 
     fn implemented(self) -> bool {
         match self {
-            BadKind::Cancel | BadKind::SlowRead => true,
-            BadKind::SlowSend | BadKind::Body(..) | BadKind::Drop(..) => false,
+            BadKind::Cancel | BadKind::SlowRead | BadKind::Body(..) => true,
+            BadKind::SlowSend | BadKind::Drop(..) => false,
         }
     }
 }
@@ -299,6 +309,9 @@ pub enum BadOutcome {
     Completed,
     /// The server ended it: closed the connection, reset the stream.
     EndedByServer,
+    /// The server answered with this status: 4xx/5xx count as ended by
+    /// the server, others as unexpected (e.g. 200 for a wrong body).
+    Answered(u16),
 }
 
 impl BadArgs {
@@ -757,28 +770,47 @@ impl BadSummary {
     }
 
     /// A disturbed request and how it ended; an error is unexpected,
-    /// counted with its class as reason (e.g. `cancel.timeout`).
+    /// counted with its class as reason (e.g. `cancel.timeout`), as is a
+    /// status below 400 (e.g. `body.short.status_200`).
     pub fn record(&mut self, kind: BadKind, outcome: Result<BadOutcome, ErrorClass>) {
         self.bad_total += 1;
         let counts = self.bad.counts_mut(kind);
         counts.sent += 1;
-        match outcome {
-            Ok(BadOutcome::Done) => {}
-            Ok(BadOutcome::Completed) => counts.completed += 1,
-            Ok(BadOutcome::EndedByServer) => counts.ended_by_server += 1,
-            Err(class) => {
-                counts.unexpected += 1;
-                let reason = match class {
+        let reason = match outcome {
+            Ok(BadOutcome::Done) => None,
+            Ok(BadOutcome::Completed) => {
+                counts.completed += 1;
+                None
+            }
+            Ok(BadOutcome::EndedByServer) => {
+                counts.ended_by_server += 1;
+                None
+            }
+            Ok(BadOutcome::Answered(status)) => {
+                *counts.status.entry(status).or_insert(0) += 1;
+                if status >= 400 {
+                    counts.ended_by_server += 1;
+                    None
+                } else {
+                    Some(format!("status_{status}"))
+                }
+            }
+            Err(class) => Some(
+                match class {
                     ErrorClass::Connect => "connect",
                     ErrorClass::Tls => "tls",
                     ErrorClass::Timeout => "timeout",
                     ErrorClass::Http => "http",
-                };
-                *self
-                    .unexpected_reasons
-                    .entry(format!("{}.{reason}", kind.key()))
-                    .or_insert(0) += 1;
-            }
+                }
+                .to_string(),
+            ),
+        };
+        if let Some(reason) = reason {
+            counts.unexpected += 1;
+            *self
+                .unexpected_reasons
+                .entry(format!("{}.{reason}", kind.reason_prefix()))
+                .or_insert(0) += 1;
         }
     }
 
@@ -893,6 +925,13 @@ mod tests {
     #[test]
     fn faults_not_built_yet_fail_at_start() {
         assert!(error(&["--bad-drop", "0.1"], Protocol::H1).contains("not implemented yet"));
+        let body = args(&["--bad-body", "0.1", "--bad-body-mode", "early-end"]).validate(
+            Protocol::H3,
+            &http::Method::POST,
+            true,
+            Duration::from_secs(30),
+        );
+        assert!(body.is_ok(), "{body:?}");
         assert!(check(&["--bad-cancel", "0.1"], Protocol::H2).is_ok());
     }
 
@@ -1110,6 +1149,20 @@ mod tests {
         assert_eq!(a.bad.cancel.as_ref().map(|c| c.unexpected), Some(1));
         assert_eq!(a.bad.drop.get("close").map(|c| c.completed), Some(1));
         assert_eq!(a.unexpected_reasons.get("cancel.timeout"), Some(&1));
+
+        // body: a status of 400 and above ends it as expected, below is unexpected
+        let mut c = config(1, 1.0, vec![(BadKind::Body(BodyMode::Short), 1.0)]).new_summary();
+        let short = BadKind::Body(BodyMode::Short);
+        c.record(short, Ok(BadOutcome::Answered(408)));
+        c.record(short, Ok(BadOutcome::Answered(200)));
+        c.record(short, Ok(BadOutcome::EndedByServer));
+        let counts = &c.bad.body["short"];
+        assert_eq!(counts.sent, 3);
+        assert_eq!(counts.ended_by_server, 2);
+        assert_eq!(counts.unexpected, 1);
+        assert_eq!(counts.status.get(&408), Some(&1));
+        assert_eq!(counts.status.get(&200), Some(&1));
+        assert_eq!(c.unexpected_reasons.get("body.short.status_200"), Some(&1));
 
         let json = serde_json::to_value(&a).expect("serializable");
         assert_eq!(json["bad"]["cancel"]["sent"], 2);

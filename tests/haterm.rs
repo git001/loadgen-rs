@@ -520,3 +520,91 @@ fn slow_read_stall_ends_and_other_streams_go_on() {
         "{r:?}"
     );
 }
+
+const WRONG_BODY: &str = "0123456789abcdef0123456789abcdef";
+
+/// `--bad-body` long and early-end (malformed): the server rejects each
+/// (400, reset, close), on every protocol that has the mode; the other
+/// requests have no errors.
+#[test]
+fn body_long_and_early_end_are_rejected() {
+    let Some(ht) = Haterm::start(None, None) else {
+        return;
+    };
+    for (protocol, url, mode) in [
+        ("h1", ht.clear_url("s=64"), "long"),
+        ("h2", ht.tls_url("s=64"), "long"),
+        ("h2", ht.tls_url("s=64"), "early-end"),
+        ("h3", ht.tls_url("s=64"), "long"),
+        ("h3", ht.tls_url("s=64"), "early-end"),
+    ] {
+        let r = run(
+            json!({"url": url, "protocol": protocol, "insecure": true,
+                   "method": "POST", "body": WRONG_BODY}),
+            json!({"requests": 60, "clients": 2, "seed": 6, "bad_body": 0.5,
+                   "bad_body_mode": mode}),
+        );
+        let bad = assert_bad_run_consistent(&r);
+        let counts = bad.bad.body.values().next().expect("body counters");
+        assert!(counts.sent > 0, "{protocol} {mode}: {r:?}");
+        assert_eq!(
+            counts.ended_by_server, counts.sent,
+            "{protocol} {mode}: {r:?}"
+        );
+        assert_eq!(r.err_total, 0, "{protocol} {mode}: {r:?}");
+    }
+}
+
+/// `--bad-body-mode abort`: sent and done; HTTP/2 and HTTP/3 keep the
+/// connection (stream reset only).
+#[test]
+fn body_abort_keeps_h2_h3_connections() {
+    let Some(ht) = Haterm::start(None, None) else {
+        return;
+    };
+    for (protocol, url) in [
+        ("h1", ht.clear_url("s=64")),
+        ("h2", ht.tls_url("s=64")),
+        ("h3", ht.tls_url("s=64")),
+    ] {
+        let r = run(
+            json!({"url": url, "protocol": protocol, "insecure": true,
+                   "method": "POST", "body": WRONG_BODY}),
+            json!({"requests": 60, "clients": 2, "seed": 7, "bad_body": 0.3,
+                   "bad_body_mode": "abort"}),
+        );
+        let bad = assert_bad_run_consistent(&r);
+        let counts = &bad.bad.body["abort"];
+        assert!(counts.sent > 0, "{protocol}: {r:?}");
+        assert_eq!(counts.unexpected, 0, "{protocol}: {r:?}");
+        assert_eq!(r.err_total, 0, "{protocol}: {r:?}");
+        if protocol != "h1" {
+            assert_eq!(r.connect_v4_count, 2, "{protocol}: {r:?}");
+        }
+    }
+}
+
+/// `--bad-body-mode short`: HATerm has no deadline for a missing body byte,
+/// so it ends with the request timeout; checked is that it is sent, counted
+/// once, and the run ends with no errors elsewhere.
+#[test]
+fn body_short_ends() {
+    let Some(ht) = Haterm::start(None, None) else {
+        return;
+    };
+    let r = run(
+        json!({"url": ht.tls_url("s=64"), "protocol": "h2", "insecure": true,
+               "method": "POST", "body": WRONG_BODY}),
+        json!({"requests": 0, "duration_s": 2.0, "clients": 2, "max_streams": 4,
+               "request_timeout_s": 0.5, "seed": 8, "bad_body": 0.2}),
+    );
+    let bad = r.bad_run.as_ref().expect("bad counters reported");
+    let counts = &bad.bad.body["short"];
+    assert!(counts.sent > 0, "{r:?}");
+    assert_eq!(
+        counts.sent,
+        counts.completed + counts.ended_by_server + counts.unexpected,
+        "{r:?}"
+    );
+    assert_eq!(r.err_total, 0, "{r:?}");
+}

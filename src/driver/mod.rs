@@ -140,6 +140,13 @@ pub const SLOW_READ_TCP_RCVBUF: u32 = 4 * 1024;
 /// receive buffers.
 pub const SLOW_READ_STREAM_WINDOW: u32 = 64 * 1024;
 
+/// `--bad-body-mode long` on HTTP/2 and HTTP/3: bytes sent beyond the
+/// announced `content-length`.
+pub const BODY_LONG_EXTRA: &[u8] = b"BAD-BODY-EXCESS!";
+/// `--bad-body-mode long` on HTTP/1.1, where bytes after the body are the
+/// next request: a line a server can only reject (400) or close on.
+pub const BODY_LONG_H1_EXCESS: &[u8] = b"BAD-BODY-EXCESS\r\n\r\n";
+
 /// Configuration passed to each driver/connection.
 #[derive(Debug, Clone)]
 pub struct RequestConfig {
@@ -289,6 +296,18 @@ impl Connection {
         config: &RequestConfig,
         fault: Option<BadAction>,
     ) -> Result<Exchange, RequestError> {
+        // a wrong request body is sent its own way (boxed dyn future), so
+        // that the normal request futures keep their size
+        if let Some(fault) = fault
+            && let BadKind::Body(mode) = fault.kind
+        {
+            let body_future: Pin<Box<dyn Future<Output = _> + '_>> = match self {
+                Connection::H1Raw(c) => Box::pin(c.send_body_fault(config, mode)),
+                Connection::H2(c) => Box::pin(c.send_body_fault(config, mode)),
+                Connection::H3(c) => Box::pin(c.send_fault(config, fault)),
+            };
+            return body_future.await.map(Exchange::Fault);
+        }
         match self {
             Connection::H1Raw(c) => c.send_request(config, fault).await,
             Connection::H2(c) => c.send_request(config, fault).await,

@@ -219,6 +219,8 @@ loadgen-rs -n 100 -c 4 -k --alpn-list=h2 https://self-signed.example.com/
 | `--bad-slow-read <RATE>` | Badly behaving clients: stop reading this share of responses after the head (see below) | — |
 | `--bad-slow-read-for <dur>` | How long a slow read stops (`pause` mode) | 2s |
 | `--bad-slow-read-mode <pause\|stall>` | `pause`: read on after the pause; `stall`: never read again | pause |
+| `--bad-body <RATE>` | Badly behaving clients: send this share of requests with a wrong body (needs `--data`/`--data-file` and e.g. `--method POST`; see below) | — |
+| `--bad-body-mode <short\|long\|abort\|early-end>` | How the body is wrong | short |
 | `--bad-share <FRAC>` | Share of the clients (connections) that behave badly | 1.0 |
 | `--seed <N>` | Seed for the faults | random, reported |
 
@@ -260,8 +262,20 @@ Faults:
     close (FIN) waits behind the unsent data; HTTP/3 nothing (reading is the only way h3
     shows a reset, and it would open the window), so an HTTP/3 stall always ends at the
     request timeout.
-- Planned: `--bad-slow-send`, `--bad-body`, `--bad-drop` (accepted, but fail at start as not
-  implemented yet).
+- `--bad-body RATE` with `--bad-body-mode` (needs a request body and a method that has one):
+  - `short`: `content-length` one byte more than the body sent, then wait; the server should
+    give up after its deadline (408, close or reset).
+  - `long`: more bytes than `content-length`: HTTP/2 and HTTP/3 16 bytes (malformed, 400 or a
+    stream error expected); HTTP/1.1 reads bytes after the body as the next request, so it
+    gets `BAD-BODY-EXCESS\r\n\r\n`, which a server can only answer with 400 or a close.
+  - `abort`: half the body, then HTTP/1.1 closes the connection, HTTP/2 sends
+    `RST_STREAM(CANCEL)`, HTTP/3 `RESET_STREAM(H3_REQUEST_CANCELLED)`; nothing is expected after.
+  - `early-end` (HTTP/2, HTTP/3): half the body, then the end of the stream (malformed).
+
+  A status of 400 and above, a reset or a close counts as `ended_by_server` (the status in
+  `status`); a status below 400 is `unexpected` (`body.<mode>.status_<code>`), as is the request
+  timeout (`body.<mode>.timeout`). The HTTP/1.1 connection is closed after each.
+- Planned: `--bad-slow-send`, `--bad-drop` (accepted, but fail at start as not implemented yet).
 
 Report fields, only with `--bad-<name>` options:
 
