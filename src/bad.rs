@@ -1181,7 +1181,7 @@ mod tests {
             DropPoint::InResponse,
         ];
         let mut seen = std::collections::BTreeSet::new();
-        for _ in 0..200 {
+        for _draw in 0..200 {
             let action = plan.draw().expect("drawn").with_drop_point(&points);
             seen.insert(action.drop_point().key());
         }

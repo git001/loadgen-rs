@@ -15,6 +15,11 @@ use crate::metrics::{ErrorClass, WorkerMetrics, add_histogram};
 
 static FIRST_REQUEST_ERROR_LOGGED: Once = Once::new();
 const IDLE_SLEEP: Duration = Duration::from_millis(1);
+/// Pause of a lane (H3: of a client) after a failed connect or TLS
+/// handshake, before it connects again: without it, a server that refuses
+/// or cannot be reached gets connect attempts in a tight loop (CPU, and
+/// err_connect counts tens of thousands per second).
+const CONNECT_RETRY_DELAY: Duration = Duration::from_millis(50);
 const RPS_PACER_MAX_TOKENS: f64 = 2.0;
 
 #[derive(Debug, Clone)]
@@ -306,7 +311,7 @@ async fn run_worker_eventloop(
         {
             Some(conn) => {
                 conns.push(Some(conn));
-                for _ in 1..lanes_per_client {
+                for _further_lane in 1..lanes_per_client {
                     let lane_conn = conns
                         .last()
                         .and_then(|slot| slot.as_ref())
@@ -315,7 +320,7 @@ async fn run_worker_eventloop(
                 }
             }
             None => {
-                for _ in 0..lanes_per_client {
+                for _lane in 0..lanes_per_client {
                     conns.push(None);
                 }
             }
@@ -457,6 +462,9 @@ async fn run_h3_client_actor(
     let mut rps_pacer =
         rps_per_client.map(|rate| RpsPacer::new(rate, RPS_PACER_MAX_TOKENS, Instant::now()));
     let mut rps_pacer_active = false;
+    let deadline_sleep =
+        run_deadline.map(|deadline| tokio::time::sleep_until((started_at + deadline).into()));
+    tokio::pin!(deadline_sleep);
 
     loop {
         let loop_now = Instant::now();
@@ -469,14 +477,10 @@ async fn run_h3_client_actor(
         let mut rps_blocked = false;
 
         // Immediate top-up to m streams per client (h2load-like behavior).
+        // The time of the loop head serves all of them (one clock read per
+        // round, not per request; the deadline was checked there).
+        let now = loop_now;
         while inflight.len() < max_streams_per_client {
-            let now = Instant::now();
-            let elapsed = now.duration_since(started_at);
-            if let Some(deadline) = run_deadline
-                && elapsed >= deadline
-            {
-                break;
-            }
             if elapsed < start_offset {
                 break;
             }
@@ -529,7 +533,7 @@ async fn run_h3_client_actor(
                         } else {
                             tracing::debug!("Warm-up request error: {e}");
                         }
-                        retry_at = now + Duration::from_millis(50);
+                        retry_at = now + CONNECT_RETRY_DELAY;
                         break;
                     }
                 }
@@ -586,32 +590,29 @@ async fn run_h3_client_actor(
             continue;
         }
 
-        let done = if let Some(deadline) = run_deadline {
-            let now = Instant::now();
-            let elapsed = now.duration_since(started_at);
-            let remaining = deadline.saturating_sub(elapsed);
-            if remaining == Duration::ZERO {
-                break;
-            }
-            match tokio::time::timeout(remaining, inflight.next()).await {
-                Ok(Some(done)) => done,
-                Ok(None) => continue,
-                // the run's deadline came while requests were in flight
-                Err(_deadline_elapsed) => break,
-            }
-        } else {
-            inflight
+        let done = match deadline_sleep.as_mut().as_pin_mut() {
+            // one timer per worker for the run's end, not one per request
+            Some(sleep) => tokio::select! {
+                // completions first (as tokio's timeout polls its future
+                // first): mostly one is ready, and the timer is then not
+                // polled at all; the loop head stops the run at the deadline
+                biased;
+                next = inflight.next() => match next {
+                    Some(done) => done,
+                    None => continue,
+                },
+                () = sleep => break,
+            },
+            None => inflight
                 .next()
                 .await
-                .expect("inflight actor future should exist")
+                .expect("inflight actor future should exist"),
         };
 
         if let Some(connect_us) = done.connect_us {
             metrics.record_connect(connect_us, done.connect_addr);
         }
         metrics.record_tls_info(done.tls_protocol.as_deref(), done.tls_cipher.as_deref());
-        let done_now = Instant::now();
-
         if done.collateral
             && let Some(kind) = drop_kind
         {
@@ -680,7 +681,7 @@ async fn run_h3_client_actor(
                 }
                 conn = None;
                 if matches!(e.class, ErrorClass::Connect | ErrorClass::Tls) {
-                    retry_at = done_now + Duration::from_millis(50);
+                    retry_at = Instant::now() + CONNECT_RETRY_DELAY;
                 }
             }
         }
@@ -999,6 +1000,9 @@ async fn run_worker_loop(
     let mut lane_cursor = 0usize;
     let mut budget_remaining = worker_budget;
     let mut budget_exhausted = !is_duration_mode && budget_remaining == 0;
+    let deadline_sleep =
+        run_deadline.map(|deadline| tokio::time::sleep_until((started_at + deadline).into()));
+    tokio::pin!(deadline_sleep);
 
     loop {
         let now = Instant::now();
@@ -1012,7 +1016,7 @@ async fn run_worker_loop(
 
         let mut scheduled_any = false;
         let mut rps_blocked_client = None;
-        for _ in 0..lane_count {
+        for _lane_step in 0..lane_count {
             let lane_idx = lane_cursor;
             lane_cursor = (lane_cursor + 1) % lane_count;
             let client_idx = lane_idx / lanes_per_client;
@@ -1101,24 +1105,23 @@ async fn run_worker_loop(
             continue;
         }
 
-        let done = if let Some(deadline) = run_deadline {
-            let now = Instant::now();
-            let elapsed = now.duration_since(started_at);
-            let remaining = deadline.saturating_sub(elapsed);
-            if remaining == Duration::ZERO {
-                break;
-            }
-            match tokio::time::timeout(remaining, inflight.next()).await {
-                Ok(Some(done)) => done,
-                Ok(None) => continue,
-                // the run's deadline came while requests were in flight
-                Err(_deadline_elapsed) => break,
-            }
-        } else {
-            inflight
+        let done = match deadline_sleep.as_mut().as_pin_mut() {
+            // one timer per worker for the run's end, not one per request
+            Some(sleep) => tokio::select! {
+                // completions first (as tokio's timeout polls its future
+                // first): mostly one is ready, and the timer is then not
+                // polled at all; the loop head stops the run at the deadline
+                biased;
+                next = inflight.next() => match next {
+                    Some(done) => done,
+                    None => continue,
+                },
+                () = sleep => break,
+            },
+            None => inflight
                 .next()
                 .await
-                .expect("inflight lane future should exist")
+                .expect("inflight lane future should exist"),
         };
 
         lane_busy[done.lane_idx] = false;
@@ -1129,7 +1132,6 @@ async fn run_worker_loop(
             worker_metrics.record_connect(connect_us, done.connect_addr);
         }
         worker_metrics.record_tls_info(done.tls_protocol.as_deref(), done.tls_cipher.as_deref());
-        let done_now = Instant::now();
         conns[done.lane_idx] = done.conn;
 
         if done.collateral
@@ -1195,7 +1197,7 @@ async fn run_worker_loop(
                 }
                 conns[done.lane_idx] = None;
                 if matches!(e.class, ErrorClass::Connect | ErrorClass::Tls) {
-                    lane_retry_at[done.lane_idx] = done_now + Duration::from_millis(50);
+                    lane_retry_at[done.lane_idx] = Instant::now() + CONNECT_RETRY_DELAY;
                 }
             }
         }
