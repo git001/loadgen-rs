@@ -113,19 +113,35 @@ loadgen-rs -n 0 -D 10s -c 4 -t 2 --alpn-list=h3 https://localhost:8443/
   - H3: N QUIC connections
 - `-m N` = max in-flight requests per connection
   - H2/H3: max concurrent request streams
-  - H1: max in-flight per connection
-- Total in-flight ≈ `c × m` (with backpressure via semaphores)
+  - H1: no pipelining, always 1 in flight per connection (`-m` has no effect)
+- Total in-flight: H2/H3 `c × m`, H1 `c`
 
 ### Scheduler
 
 - **Count mode** (`-n`): Shared atomic counter decremented by each worker
-- **Duration mode** (`-D`): CancellationToken triggered after the specified duration
+- **Duration mode** (`-D`): each worker stops at the deadline (one timer per worker);
+  requests still in flight then are not counted
 - `-D` takes priority over `-n` (h2load semantics)
 - **RPS mode** (`--rps`): h2load-compatible per-client request start rate limiter
   in the measurement phase.
   Aggregate target is `--rps * -c`.
   `rps` in output remains completion-based for backward compatibility, while
   `started_rps` reports actual start-rate.
+
+### Performance Notes
+
+- One OS thread per `-t`, each with its own current-thread tokio runtime and its own
+  metrics; nothing is shared or locked per request.
+- HTTP/1.1 and HTTP/2 use their own request paths (raw TCP/TLS + `httparse`, the `h2`
+  crate directly); idle lanes wait in a queue, so scheduling costs the same with 64 or
+  thousands of lanes.
+- HTTP/3 is mostly bound by `quinn` and `h3`: in a profile most of the time is spent in
+  them (QUIC packet handling, copies, allocations). `h3` 0.0.8 Huffman-encodes the request
+  headers anew for every request and copies response header values byte by byte; with
+  `-t 1` these two are about 5 % of the CPU time. loadgen-rs's own HTTP/3 loop is about 3 %.
+- For stable numbers pin the load generator and the server to separate CPUs (P-cores on
+  hybrid CPUs), e.g. `taskset -c 12 loadgen-rs -t 1 ...`; compare work per request with
+  `perf stat -e instructions,cycles` and a fixed `-n`, as rps varies with clock speed.
 
 ## Build
 
