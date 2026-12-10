@@ -528,7 +528,7 @@ Endpoints: `GET /health`, `GET /status`, `POST /run`, `POST /run-script`.
 
 > **Security:** the worker-agent has no authentication and speaks plain HTTP. Run it only in
 > a trusted private network and do not expose its port to the internet (the Terraform
-> example does by default). See [docs/distributed-mode.md](docs/distributed-mode.md#security-trusted-private-network-only).
+> example keeps it closed unless `controller_cidrs` is set). See [docs/distributed-mode.md](docs/distributed-mode.md#security-trusted-private-network-only).
 
 ### Scripted Scenarios on Workers
 

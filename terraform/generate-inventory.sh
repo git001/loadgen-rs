@@ -2,8 +2,10 @@
 ##############################################################################
 # generate-inventory.sh — Create Ansible inventory from Terraform outputs
 #
-# Run after `terraform apply` to generate ansible/inventory.ini
-# with the public IPs of the Hetzner Cloud worker machines.
+# Run after `terraform apply` to generate ansible/inventory.ini. Ansible
+# connects over the public IPs (SSH). The worker-agent (no authentication)
+# listens on the private IP and is reached there, unless controller_cidrs is
+# set: then it listens on all addresses and is reached over the public IP.
 #
 # Usage:
 #   cd terraform && ./generate-inventory.sh
@@ -20,6 +22,9 @@ cd "$SCRIPT_DIR"
 echo "==> Reading Terraform outputs..."
 
 WORKER_PUBLIC=$(terraform output -json worker_public_ips)
+WORKER_PRIVATE=$(terraform output -json worker_private_ips)
+CONTROLLER_CIDRS=$(terraform output -json controller_cidrs)
+PUBLIC_AGENT=$(echo "$CONTROLLER_CIDRS" | python3 -c "import sys,json; print('yes' if json.load(sys.stdin) else 'no')")
 WORKER_NAMES=$(terraform output -json worker_names)
 WORKER_PORT=$(terraform output -raw worker_port)
 DEPLOY_DIR=$(terraform output -raw deploy_dir)
@@ -46,7 +51,16 @@ EOF
 for i in $(seq 0 $((WORKER_COUNT - 1))); do
   NAME=$(echo "$WORKER_NAMES" | python3 -c "import sys,json; print(json.load(sys.stdin)[$i])")
   PUB_IP=$(echo "$WORKER_PUBLIC" | python3 -c "import sys,json; print(json.load(sys.stdin)[$i])")
-  echo "${NAME}  ansible_host=${PUB_IP}  worker_port=${WORKER_PORT}" >> "$INVENTORY_FILE"
+  PRIV_IP=$(echo "$WORKER_PRIVATE" | python3 -c "import sys,json; print(json.load(sys.stdin)[$i])")
+  if [[ "$PUBLIC_AGENT" == "yes" ]]; then
+    # port opened for controller_cidrs only (firewall.tf)
+    LISTEN=0.0.0.0
+    URL_HOST=$PUB_IP
+  else
+    LISTEN=$PRIV_IP
+    URL_HOST=$PRIV_IP
+  fi
+  echo "${NAME}  ansible_host=${PUB_IP}  worker_listen=${LISTEN}  worker_url_host=${URL_HOST}  worker_port=${WORKER_PORT}" >> "$INVENTORY_FILE"
 done
 
 cat >> "$INVENTORY_FILE" <<EOF
@@ -55,7 +69,6 @@ cat >> "$INVENTORY_FILE" <<EOF
 ansible_user=root
 ansible_ssh_common_args=-o StrictHostKeyChecking=no
 deploy_dir=${DEPLOY_DIR}
-worker_listen=0.0.0.0
 worker_port=${WORKER_PORT}
 deno_bin=deno
 deno_version=${DENO_VERSION}
@@ -67,3 +80,8 @@ cat "$INVENTORY_FILE"
 echo ""
 echo "==> Next steps:"
 echo "  ansible-playbook -i ansible/inventory.ini ansible/deploy-workers.yml"
+if [[ "$PUBLIC_AGENT" == "no" ]]; then
+  echo ""
+  echo "NOTE: the worker-agents listen on their private IPs only: run the controller"
+  echo "      in the private network (or set controller_cidrs in terraform.tfvars)."
+fi

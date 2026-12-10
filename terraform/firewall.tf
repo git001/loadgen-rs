@@ -1,12 +1,10 @@
 ##############################################################################
-# Firewall – Allow SSH + worker-agent port from anywhere
+# Firewall – public interface of the workers
 #
-# WARNING: the worker-agent has no authentication. With these rules anyone on
-# the internet can use the workers to send load to any target. Restrict
-# source_ips to your controller's address, or remove the worker-port rule when
-# the controller reaches the workers over the private network (Hetzner Cloud
-# Firewalls filter the public interface only). See docs/distributed-mode.md,
-# "Security".
+# The worker-agent has no authentication (docs/distributed-mode.md,
+# "Security"). Its port is opened only for var.controller_cidrs; by default
+# (empty) it is not opened at all and the controller reaches the workers over
+# the private network, which Hetzner Cloud Firewalls do not filter.
 ##############################################################################
 
 resource "hcloud_firewall" "worker" {
@@ -20,12 +18,15 @@ resource "hcloud_firewall" "worker" {
     source_ips  = ["0.0.0.0/0", "::/0"]
   }
 
-  rule {
-    description = "Allow worker-agent port"
-    direction   = "in"
-    protocol    = "tcp"
-    port        = tostring(var.worker_port)
-    source_ips  = ["0.0.0.0/0", "::/0"]
+  dynamic "rule" {
+    for_each = length(var.controller_cidrs) > 0 ? [1] : []
+    content {
+      description = "Allow worker-agent port from the controller only"
+      direction   = "in"
+      protocol    = "tcp"
+      port        = tostring(var.worker_port)
+      source_ips  = var.controller_cidrs
+    }
   }
 }
 

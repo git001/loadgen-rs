@@ -101,7 +101,8 @@ hosts = inv.get('workers', {}).get('hosts', [])
 hostvars = inv.get('_meta', {}).get('hostvars', {})
 for h in hosts:
     v = hostvars.get(h, {})
-    host = v.get('ansible_host', h)
+    # where the agent listens (private IP), else the SSH address
+    host = v.get('worker_url_host') or v.get('ansible_host', h)
     port = v.get('worker_port', 9091)
     print(f'http://{host}:{port}')
 "

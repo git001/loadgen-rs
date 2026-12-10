@@ -32,7 +32,7 @@
 
     - name: Verify worker is stopped
       ansible.builtin.uri:
-        url: "http://{{ ansible_host | default(inventory_hostname) }}:{{ worker_port | default(9091) }}/health"
+        url: "http://{{ worker_url_host | default(ansible_host) | default(inventory_hostname) }}:{{ worker_port | default(9091) }}/health"
         status_code: [-1, 502, 503]
       register: health_check
       failed_when: false

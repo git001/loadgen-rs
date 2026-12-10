@@ -81,11 +81,13 @@ Requirements:
 - Let the agent listen on the private address, not on every interface:
   `--listen 10.0.1.10:9091` (Ansible: `worker_listen=<private IP>`; the default
   `0.0.0.0` listens on the public address too).
-- Do not open the worker port to the internet. **The Terraform example does**:
-  `terraform/firewall.tf` allows it (and SSH) from `0.0.0.0/0`, and the Hetzner servers
-  get public addresses. Restrict `source_ips` to your controller, or drop the
-  worker-port rule when the controller is in the private network (Hetzner Cloud Firewalls
-  apply to the public interface only).
+- Do not open the worker port to the internet. The Terraform example does not by default:
+  `controller_cidrs` is empty, the port stays closed on the public addresses, and
+  `generate-inventory.sh` lets the agent listen on its private IP (`worker_listen`) and
+  points the controller there (`worker_url_host`), so the controller must run in the
+  private network `10.0.1.0/24`. With `controller_cidrs = ["<controller IP>/32"]` the port
+  is opened for those networks only and the agent is reached over the public IP. (Hetzner
+  Cloud Firewalls filter the public interface only.)
 - Stop the workers after the run (`ansible/stop-workers.yml`, `--stop-after`).
 
 ## Worker Agent

@@ -7,5 +7,8 @@ ssh_key_name = "my-ssh-key"
 # worker_type  = "ccx23"     # ccx23: 8 vCPU/16GB, ccx33: 16 vCPU/32GB
 # worker_count = 2
 # worker_port  = 9091
+# Worker-agent port over the public addresses (no authentication!). Default []:
+# not opened; the controller must run in the private network 10.0.1.0/24.
+# controller_cidrs = ["203.0.113.7/32"]
 # deploy_dir   = "/opt/loadgen"
 # deno_version = "2.7.1"

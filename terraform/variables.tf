@@ -54,6 +54,17 @@ variable "worker_port" {
   default     = 9091
 }
 
+variable "controller_cidrs" {
+  description = <<-EOT
+    Networks allowed to reach the worker-agent port over the public addresses,
+    e.g. ["203.0.113.7/32"]. The agent has no authentication. Empty (default):
+    the port is not opened; the agent listens on the private network address
+    and the controller must run in that network.
+  EOT
+  type        = list(string)
+  default     = []
+}
+
 variable "deploy_dir" {
   description = "Remote directory for loadgen deployment"
   type        = string

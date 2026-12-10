@@ -22,6 +22,11 @@ output "worker_port" {
   value       = var.worker_port
 }
 
+output "controller_cidrs" {
+  description = "Networks allowed to reach the worker port (empty: private network only)"
+  value       = var.controller_cidrs
+}
+
 output "deploy_dir" {
   description = "Remote deployment directory"
   value       = var.deploy_dir
