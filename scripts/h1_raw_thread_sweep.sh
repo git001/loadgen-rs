@@ -112,7 +112,7 @@ done
 echo
 echo "=== Per-run summary ==="
 jq -rs '
-  ["threads","round","rps","mbps_in","latency_p50_us","latency_p90_us","latency_p99_us","ttfb_p50_us","elapsed_s"],
+  ["threads","round","rps","mbps_in","latency_p50_us","latency_p90_us","latency_p99_us","ttfb_p50_us","elapsed_s","err_total","retried","clamped"],
   (.[] | [
     (.threads_actual|tostring),
     (.round|tostring),
@@ -122,7 +122,10 @@ jq -rs '
     (.latency_p90_us|tostring),
     (.latency_p99_us|tostring),
     (.ttfb_p50_us|tostring),
-    (.elapsed_s|tostring)
+    (.elapsed_s|tostring),
+    (.err_total|tostring),
+    ((.refused_retries // 0)|tostring),
+    ((.hist_clamped // 0)|tostring)
   ]) | @tsv
 ' "$tmp_json" | column -t -s $'\t'
 
@@ -141,10 +144,13 @@ jq -rs '
       latency_p90_avg: (map(.latency_p90_us) | add / length),
       latency_p99_avg: (map(.latency_p99_us) | add / length),
       ttfb_p50_avg: (map(.ttfb_p50_us) | add / length),
-      elapsed_avg: (map(.elapsed_s) | add / length)
+      elapsed_avg: (map(.elapsed_s) | add / length),
+      err_sum: (map(.err_total) | add),
+      retried_sum: (map(.refused_retries // 0) | add),
+      clamped_sum: (map(.hist_clamped // 0) | add)
     })
   | sort_by(.threads)
-  | (["threads","runs","rps_avg","rps_min","rps_max","mbps_in_avg","lat_p50_avg_us","lat_p90_avg_us","lat_p99_avg_us","ttfb_p50_avg_us","elapsed_avg_s"]),
+  | (["threads","runs","rps_avg","rps_min","rps_max","mbps_in_avg","lat_p50_avg_us","lat_p90_avg_us","lat_p99_avg_us","ttfb_p50_avg_us","elapsed_avg_s","err_sum","retried_sum","clamped_sum"]),
     (.[] | [
       (.threads|tostring),
       (.runs|tostring),
@@ -156,6 +162,9 @@ jq -rs '
       (.latency_p90_avg|tostring),
       (.latency_p99_avg|tostring),
       (.ttfb_p50_avg|tostring),
-      (.elapsed_avg|tostring)
+      (.elapsed_avg|tostring),
+      (.err_sum|tostring),
+      (.retried_sum|tostring),
+      (.clamped_sum|tostring)
     ]) | @tsv
 ' "$tmp_json" | column -t -s $'\t'
