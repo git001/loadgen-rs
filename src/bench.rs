@@ -7,6 +7,7 @@ use bytes::Bytes;
 use http::{HeaderName, HeaderValue};
 use serde::{Deserialize, Serialize};
 
+use crate::bad::BadArgs;
 use crate::cli::Protocol;
 use crate::driver::{ConnectionFactory, IpVersion, RequestConfig};
 use crate::metrics::RunReport;
@@ -127,12 +128,85 @@ const fn default_metrics_sample() -> u32 {
     1
 }
 
+/// One benchmark run with typed values. The CLI (`main.rs`) and the JSON
+/// config (`run_from_config`, FFI) both build one, so both run the same
+/// checks and the same flow.
+pub struct RunPlan<'a> {
+    pub protocol: Protocol,
+    pub url: &'a str,
+    pub method: &'a str,
+    pub headers: Vec<(HeaderName, HeaderValue)>,
+    pub body: Option<Bytes>,
+    pub connect_timeout: Duration,
+    pub request_timeout: Duration,
+    pub retry_refused: u32,
+    pub tail_friendly: bool,
+    pub insecure: bool,
+    pub tls_ciphers: Option<&'a str>,
+    pub tls_ca: Option<&'a Path>,
+    pub tcp_quickack: bool,
+    pub v4: bool,
+    pub v6: bool,
+    pub clients: usize,
+    pub threads: usize,
+    pub max_streams: u32,
+    pub metrics_sample: u32,
+    /// `-n`; ignored when `duration` is set.
+    pub requests: u64,
+    pub duration: Option<Duration>,
+    pub warm_up_time: Duration,
+    pub ramp_up_time: Duration,
+    /// Per client, as `--rps`.
+    pub rps: Option<f64>,
+    pub export_histograms: bool,
+    pub bad: &'a BadArgs,
+}
+
 pub fn run_from_config(config: BenchConfig) -> Result<RunReport> {
-    validate_config(&config)?;
+    let headers = parse_headers(&config.headers)?;
+    let body = config
+        .body
+        .as_ref()
+        .map(|v| Bytes::copy_from_slice(v.as_bytes()));
+    let duration = match config.duration_s {
+        Some(v) => Some(duration_from_secs("duration_s", v)?),
+        None => None,
+    };
+    run_plan(RunPlan {
+        protocol: config.protocol.into(),
+        url: &config.url,
+        method: &config.method,
+        headers,
+        body,
+        connect_timeout: duration_from_secs("connect_timeout_s", config.connect_timeout_s)?,
+        request_timeout: duration_from_secs("request_timeout_s", config.request_timeout_s)?,
+        retry_refused: config.retry_refused,
+        tail_friendly: config.tail_friendly,
+        insecure: config.insecure,
+        tls_ciphers: config.tls_ciphers.as_deref(),
+        tls_ca: config.tls_ca.as_deref().map(Path::new),
+        tcp_quickack: config.tcp_quickack,
+        v4: config.v4,
+        v6: config.v6,
+        clients: config.clients,
+        threads: config.threads,
+        max_streams: config.max_streams,
+        metrics_sample: config.metrics_sample,
+        requests: config.requests,
+        duration,
+        warm_up_time: duration_from_secs("warm_up_time_s", config.warm_up_time_s)?,
+        ramp_up_time: duration_from_secs("ramp_up_time_s", config.ramp_up_time_s)?,
+        rps: config.rps,
+        export_histograms: config.export_histograms,
+        bad: &config.bad,
+    })
+}
 
-    let protocol: Protocol = config.protocol.into();
-    let url: http::Uri = config.url.parse().context("Invalid URL")?;
-
+/// Check the plan, build the connection factory, run and merge the report.
+pub fn run_plan(plan: RunPlan<'_>) -> Result<RunReport> {
+    validate_plan(&plan)?;
+    let protocol = plan.protocol;
+    let url: http::Uri = plan.url.parse().context("Invalid URL")?;
     match url.scheme_str() {
         Some("http") | Some("https") => {}
         Some(s) => anyhow::bail!("Unsupported URL scheme: {s}"),
@@ -140,63 +214,62 @@ pub fn run_from_config(config: BenchConfig) -> Result<RunReport> {
     }
 
     maybe_warn_container_localhost_target(&url);
-    maybe_warn_tcp_quickack(protocol, config.tcp_quickack);
+    maybe_warn_tcp_quickack(protocol, plan.tcp_quickack);
 
-    let method: http::Method = config.method.parse().context("Invalid HTTP method")?;
-    let headers = parse_headers(&config.headers)?;
-    let body = config
-        .body
-        .as_ref()
-        .map(|v| Bytes::copy_from_slice(v.as_bytes()));
-
-    let bad = config
+    let method: http::Method = plan.method.parse().context("Invalid HTTP method")?;
+    let bad = plan
         .bad
-        .validate(
-            protocol,
-            &method,
-            body.is_some(),
-            duration_from_secs("request_timeout_s", config.request_timeout_s)?,
-        )?
+        .validate(protocol, &method, plan.body.is_some(), plan.request_timeout)?
         .map(Arc::new);
+    if let Some(bad) = &bad {
+        tracing::info!(
+            "Badly behaving clients: seed={} share={}",
+            bad.seed,
+            bad.share
+        );
+    }
 
+    let ip_version = match (plan.v4, plan.v6) {
+        (true, false) => Some(IpVersion::V4),
+        (false, true) => Some(IpVersion::V6),
+        // both set is rejected in validate_plan
+        (false, false) | (true, true) => None,
+    };
+    let factory = Arc::new(build_factory(&plan, &url, ip_version)?);
     let request_config = Arc::new(RequestConfig {
         url: url.clone(),
         method,
-        headers,
-        body,
-        request_timeout: duration_from_secs("request_timeout_s", config.request_timeout_s)?,
-        tail_friendly: config.tail_friendly,
-        retry_refused: config.retry_refused,
+        headers: plan.headers,
+        body: plan.body,
+        request_timeout: plan.request_timeout,
+        tail_friendly: plan.tail_friendly,
+        retry_refused: plan.retry_refused,
     });
 
-    let factory = Arc::new(build_factory(&config, protocol, &url)?);
-
-    let duration = match config.duration_s {
-        Some(v) => Some(duration_from_secs("duration_s", v)?),
-        None => None,
+    let (total_requests, mode_str) = match plan.duration {
+        Some(_) => (u64::MAX, "duration"),
+        None => (plan.requests, "count"),
     };
-    let warm_up_time = duration_from_secs("warm_up_time_s", config.warm_up_time_s)?;
-    let ramp_up_time = duration_from_secs("ramp_up_time_s", config.ramp_up_time_s)?;
-
-    let (total_requests, mode_str) = if duration.is_some() {
-        (u64::MAX, "duration")
-    } else {
-        (config.requests, "count")
-    };
+    tracing::info!(
+        "Starting benchmark: proto={protocol}, clients={}, threads={}, max_streams={}, mode={mode_str}",
+        plan.clients,
+        plan.threads,
+        plan.max_streams,
+    );
 
     let (worker_metrics, elapsed) = crate::runner::run_benchmark(
         factory,
         request_config,
-        config.clients,
-        config.max_streams,
-        config.threads,
-        config.tail_friendly,
-        config.metrics_sample,
+        plan.clients,
+        plan.max_streams,
+        plan.threads,
+        plan.tail_friendly,
+        plan.metrics_sample,
         total_requests,
-        duration,
-        warm_up_time,
-        ramp_up_time,
-        config.rps,
+        plan.duration,
+        plan.warm_up_time,
+        plan.ramp_up_time,
+        plan.rps,
         bad.clone(),
     );
 
@@ -204,42 +277,40 @@ pub fn run_from_config(config: BenchConfig) -> Result<RunReport> {
         worker_metrics,
         elapsed,
         &protocol.to_string(),
-        &config.url,
+        plan.url,
         (protocol == Protocol::H3).then_some("quinn"),
-        config.clients,
-        config.threads,
-        config.max_streams,
+        plan.clients,
+        plan.threads,
+        plan.max_streams,
         mode_str,
-        config.duration_s.unwrap_or(0.0),
-        config.metrics_sample,
-        config.requests,
-        config
-            .rps
-            .map(|per_client| per_client * config.clients as f64),
-        config.export_histograms,
+        plan.duration.map_or(0.0, |d| d.as_secs_f64()),
+        plan.metrics_sample,
+        plan.requests,
+        plan.rps.map(|per_client| per_client * plan.clients as f64),
+        plan.export_histograms,
         bad.as_deref(),
     ))
 }
 
-fn validate_config(config: &BenchConfig) -> Result<()> {
-    if config.clients == 0 {
-        anyhow::bail!("clients must be >= 1");
+fn validate_plan(plan: &RunPlan<'_>) -> Result<()> {
+    if plan.clients == 0 {
+        anyhow::bail!("clients (-c) must be >= 1");
     }
-    if config.threads == 0 {
-        anyhow::bail!("threads must be >= 1");
+    if plan.threads == 0 {
+        anyhow::bail!("threads (-t) must be >= 1");
     }
-    if config.max_streams == 0 {
-        anyhow::bail!("max_streams must be >= 1");
+    if plan.max_streams == 0 {
+        anyhow::bail!("max_streams (-m) must be >= 1");
     }
-    if config.metrics_sample == 0 {
+    if plan.metrics_sample == 0 {
         anyhow::bail!("metrics_sample must be >= 1");
     }
-    if let Some(rps) = config.rps
+    if let Some(rps) = plan.rps
         && (!rps.is_finite() || rps <= 0.0)
     {
         anyhow::bail!("rps must be > 0");
     }
-    if config.v4 && config.v6 {
+    if plan.v4 && plan.v6 {
         anyhow::bail!("v4 and v6 cannot both be true");
     }
     Ok(())
@@ -263,74 +334,61 @@ fn duration_from_secs(field: &str, value: f64) -> Result<Duration> {
 }
 
 fn build_factory(
-    config: &BenchConfig,
-    protocol: Protocol,
+    plan: &RunPlan<'_>,
     url: &http::Uri,
+    ip_version: Option<IpVersion>,
 ) -> Result<ConnectionFactory> {
-    let tls_ca_path = config.tls_ca.as_deref().map(Path::new);
-    let forced_ip_version = if config.v4 {
-        Some(IpVersion::V4)
-    } else if config.v6 {
-        Some(IpVersion::V6)
-    } else {
-        None
-    };
-
-    let connect_timeout = duration_from_secs("connect_timeout_s", config.connect_timeout_s)?;
-
-    match protocol {
+    match plan.protocol {
         Protocol::H1 => {
             let tls_config = crate::tls::build_rustls_config(
                 Protocol::H1,
-                config.insecure,
-                config.tls_ciphers.as_deref(),
-                tls_ca_path,
+                plan.insecure,
+                plan.tls_ciphers,
+                plan.tls_ca,
             )?;
             Ok(ConnectionFactory::H1Raw(
                 crate::driver::h1_raw::H1RawFactory::from_url(
                     url,
                     tls_config,
-                    connect_timeout,
-                    config.tcp_quickack,
-                    forced_ip_version,
+                    plan.connect_timeout,
+                    plan.tcp_quickack,
+                    ip_version,
                 )?,
             ))
         }
         Protocol::H2 => {
             let tls_config = crate::tls::build_rustls_config(
                 Protocol::H2,
-                config.insecure,
-                config.tls_ciphers.as_deref(),
-                tls_ca_path,
+                plan.insecure,
+                plan.tls_ciphers,
+                plan.tls_ca,
             )?;
             Ok(ConnectionFactory::H2(
                 crate::driver::h2::H2Factory::from_url(
                     url,
                     tls_config,
-                    connect_timeout,
-                    config.tcp_quickack,
-                    forced_ip_version,
+                    plan.connect_timeout,
+                    plan.tcp_quickack,
+                    ip_version,
                 )?,
             ))
         }
-        Protocol::H3 => {
-            let factory = crate::driver::h3::H3Factory::from_url(
+        Protocol::H3 => Ok(ConnectionFactory::H3(
+            crate::driver::h3::H3Factory::from_url(
                 url,
-                connect_timeout,
-                config.insecure,
-                config.tls_ciphers.as_deref(),
-                tls_ca_path,
-                forced_ip_version,
-            )?;
-            Ok(ConnectionFactory::H3(factory))
-        }
+                plan.connect_timeout,
+                plan.insecure,
+                plan.tls_ciphers,
+                plan.tls_ca,
+                ip_version,
+            )?,
+        )),
     }
 }
 
 fn maybe_warn_container_localhost_target(url: &http::Uri) {
-    let host = match url.host() {
-        Some(host) => host,
-        None => return,
+    let Some(host) = url.host() else {
+        return;
     };
 
     let is_local_target = matches!(host, "localhost" | "127.0.0.1" | "::1");
@@ -346,14 +404,20 @@ fn maybe_warn_container_localhost_target(url: &http::Uri) {
 
 fn running_in_container() -> bool {
     std::env::var_os("container").is_some()
-        || std::path::Path::new("/.dockerenv").exists()
-        || std::path::Path::new("/run/.containerenv").exists()
+        || Path::new("/.dockerenv").exists()
+        || Path::new("/run/.containerenv").exists()
 }
 
+/// Best-effort heuristic:
+/// isolated container networking usually exposes only `lo` and one veth-style interface.
+/// host networking typically exposes additional host interfaces.
 fn likely_isolated_container_network() -> bool {
     let entries = match std::fs::read_dir("/sys/class/net") {
         Ok(entries) => entries,
-        Err(_) => return false,
+        Err(e) => {
+            tracing::debug!("Cannot read /sys/class/net: {e}");
+            return false;
+        }
     };
 
     let mut non_loopback = 0usize;
@@ -374,9 +438,9 @@ fn maybe_warn_tcp_quickack(protocol: Protocol, enabled: bool) {
     }
 
     if protocol == Protocol::H3 {
-        tracing::warn!("tcp_quickack applies only to TCP (H1/H2); ignored for h3");
+        tracing::warn!("--tcp-quickack (tcp_quickack) applies only to TCP (H1/H2); ignored for h3");
     }
 
     #[cfg(not(target_os = "linux"))]
-    tracing::warn!("tcp_quickack is currently only supported on Linux");
+    tracing::warn!("--tcp-quickack (tcp_quickack) is currently only supported on Linux");
 }

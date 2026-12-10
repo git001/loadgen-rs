@@ -176,7 +176,7 @@ impl Cli {
         match self.alpn_list {
             Some(AlpnProtocol::H2) => Protocol::H2,
             Some(AlpnProtocol::H3) => Protocol::H3,
-            _ => Protocol::H1, // default to HTTP/1.1
+            None => Protocol::H1, // default to HTTP/1.1
         }
     }
 
