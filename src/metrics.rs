@@ -8,6 +8,8 @@ use hdrhistogram::serialization::{
 };
 use serde::{Deserialize, Serialize};
 
+use crate::bad::{BadConfig, BadSummary};
+
 const STATUS_FASTPATH_MAX: usize = 600;
 
 /// Highest value (µs) the latency/TTFB/connect histograms hold: 1 hour,
@@ -64,6 +66,8 @@ pub struct WorkerMetrics {
     pub status_counts_other: HashMap<u16, u64>,
     pub tls_protocol: Option<String>,
     pub tls_cipher: Option<String>,
+    /// Counters of the --bad-<name> options; `None` without them.
+    pub bad: Option<Box<BadSummary>>,
 }
 
 impl Default for WorkerMetrics {
@@ -96,6 +100,7 @@ impl WorkerMetrics {
             status_counts_other: HashMap::new(),
             tls_protocol: None,
             tls_cipher: None,
+            bad: None,
         }
     }
 
@@ -271,6 +276,11 @@ pub struct RunReport {
     pub ttfb_hist_b64: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none", default)]
     pub connect_hist_b64: Option<String>,
+
+    /// `seed`, `bad_share`, `bad_total`, `good`, `bad`,
+    /// `unexpected_reasons`: only with --bad-<name> options.
+    #[serde(flatten)]
+    pub bad_run: Option<BadSummary>,
 }
 
 /// Serialize an HdrHistogram to V2-Deflate format, then base64-encode.
@@ -319,6 +329,7 @@ pub fn merge_metrics(
     requests_target: u64,
     rps_target: Option<f64>,
     export_histograms: bool,
+    bad: Option<&BadConfig>,
 ) -> RunReport {
     let mut latency = new_histogram();
     let mut ttfb = new_histogram();
@@ -340,6 +351,7 @@ pub fn merge_metrics(
     let mut status_counts: BTreeMap<u16, u64> = BTreeMap::new();
     let mut tls_protocol: Option<String> = None;
     let mut tls_cipher: Option<String> = None;
+    let mut bad_run = bad.map(BadConfig::new_summary);
 
     for w in workers {
         add_histogram(&mut latency, &w.latency_hist, "latency");
@@ -374,6 +386,9 @@ pub fn merge_metrics(
         }
         for (addr, count) in w.connect_addr_counts {
             *connect_addr_counts.entry(addr).or_insert(0) += count;
+        }
+        if let (Some(into), Some(from)) = (bad_run.as_mut(), w.bad.as_deref()) {
+            into.add(from);
         }
     }
 
@@ -496,6 +511,7 @@ pub fn merge_metrics(
         } else {
             None
         },
+        bad_run,
     }
 }
 
@@ -554,6 +570,7 @@ pub fn merge_distributed_reports(reports: Vec<RunReport>) -> Result<RunReport, S
     let duration_s = first.duration_s;
     let metrics_sample = first.metrics_sample;
     let rps_target = first.rps_target;
+    let mut bad_run: Option<BadSummary> = None;
 
     for r in &reports {
         // Merge histograms
@@ -596,6 +613,12 @@ pub fn merge_distributed_reports(reports: Vec<RunReport>) -> Result<RunReport, S
 
         if r.elapsed_s > elapsed_s {
             elapsed_s = r.elapsed_s;
+        }
+        if let Some(from) = &r.bad_run {
+            match bad_run.as_mut() {
+                Some(into) => into.add(from),
+                None => bad_run = Some(from.clone()),
+            }
         }
     }
 
@@ -707,6 +730,7 @@ pub fn merge_distributed_reports(reports: Vec<RunReport>) -> Result<RunReport, S
         latency_hist_b64: None,
         ttfb_hist_b64: None,
         connect_hist_b64: None,
+        bad_run,
     })
 }
 
@@ -765,6 +789,7 @@ mod tests {
             10,
             Some(12.5),
             false,
+            None,
         );
 
         assert!((report.rps - 5.0).abs() < 1e-9);
@@ -795,6 +820,7 @@ mod tests {
             10,
             None,
             false,
+            None,
         );
 
         assert_eq!(report.rps_target, None);

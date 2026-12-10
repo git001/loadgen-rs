@@ -1,3 +1,4 @@
+mod bad;
 mod cli;
 mod driver;
 mod metrics;
@@ -57,6 +58,17 @@ async fn async_main(cli: Cli, protocol: Protocol, url: http::Uri) -> Result<()> 
     let method: http::Method = cli.method.parse().context("Invalid HTTP method")?;
     let headers = cli.parsed_headers()?;
     let body = cli.request_body()?.map(Bytes::from);
+    let bad = cli
+        .bad
+        .validate(protocol, &method, body.is_some())?
+        .map(Arc::new);
+    if let Some(bad) = &bad {
+        tracing::info!(
+            "Badly behaving clients: seed={} share={}",
+            bad.seed,
+            bad.share
+        );
+    }
 
     let request_config = Arc::new(RequestConfig {
         url: url.clone(),
@@ -107,6 +119,7 @@ async fn async_main(cli: Cli, protocol: Protocol, url: http::Uri) -> Result<()> 
         cli.warm_up_time,
         cli.ramp_up_time,
         cli.rps,
+        bad.clone(),
     );
 
     // Merge and report
@@ -125,6 +138,7 @@ async fn async_main(cli: Cli, protocol: Protocol, url: http::Uri) -> Result<()> 
         cli.requests,
         cli.rps.map(|per_client| per_client * cli.clients as f64),
         false,
+        bad.as_deref(),
     );
 
     // Print human-readable summary unless disabled.

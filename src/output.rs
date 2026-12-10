@@ -250,6 +250,38 @@ pub fn print_summary(report: &RunReport) {
             report.hist_clamped
         );
     }
+    if let Some(bad) = &report.bad_run {
+        println!(
+            "Bad clients:      seed={} share={}; good: requests={} ok={} errors={}",
+            bad.seed, bad.bad_share, bad.good.requests, bad.good.ok, bad.good.err_total
+        );
+        let mut faults = Vec::new();
+        for (name, counts) in [
+            ("cancel", &bad.bad.cancel),
+            ("slow_read", &bad.bad.slow_read),
+            ("slow_send", &bad.bad.slow_send),
+        ] {
+            if let Some(c) = counts {
+                faults.push(format!(
+                    "{name} sent={} unexpected={}",
+                    c.sent, c.unexpected
+                ));
+            }
+        }
+        for (name, modes) in [("body", &bad.bad.body), ("drop", &bad.bad.drop)] {
+            for (mode, c) in modes {
+                faults.push(format!(
+                    "{name}.{mode} sent={} unexpected={}",
+                    c.sent, c.unexpected
+                ));
+            }
+        }
+        println!(
+            "Disturbed:        {} (not in ok/errors/latency); {}",
+            bad.bad_total,
+            faults.join(", ")
+        );
+    }
     if !report.status_counts.is_empty() {
         println!(
             "Status classes:   2xx={} 3xx={} 4xx={} 5xx={}",
@@ -384,6 +416,7 @@ mod tests {
             latency_hist_b64: None,
             ttfb_hist_b64: None,
             connect_hist_b64: None,
+            bad_run: None,
         }
     }
 

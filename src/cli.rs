@@ -131,6 +131,10 @@ pub struct Cli {
     /// Record latency/TTFB metrics only for every Nth successful request (1 = all)
     #[arg(long = "metrics-sample", default_value = "1", value_parser = parse_metrics_sample)]
     pub metrics_sample: u32,
+
+    /// Badly behaving clients (--seed, --bad-share, --bad-<name> ...).
+    #[command(flatten, next_help_heading = "Badly behaving clients")]
+    pub bad: crate::bad::BadArgs,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, clap::ValueEnum)]
@@ -212,7 +216,7 @@ impl Cli {
 }
 
 /// Parse a duration string like "10s", "1m", "500ms", or bare number (seconds).
-fn parse_duration(s: &str) -> Result<Duration, String> {
+pub fn parse_duration(s: &str) -> Result<Duration, String> {
     let s = s.trim();
     if let Some(ms) = s.strip_suffix("ms") {
         let val: u64 = ms.parse().map_err(|e| format!("Invalid duration: {e}"))?;

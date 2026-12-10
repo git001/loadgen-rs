@@ -1,3 +1,4 @@
+pub mod bad;
 pub mod bench;
 pub mod cli;
 pub mod driver;

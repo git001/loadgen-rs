@@ -88,6 +88,11 @@ pub struct BenchConfig {
     pub v6: bool,
     #[serde(default)]
     pub export_histograms: bool,
+    /// As the --seed/--bad-* options (`seed`, `bad_share`, `bad_cancel`,
+    /// ...; durations in seconds: `bad_slow_read_for_s`,
+    /// `bad_slow_send_gap_s`).
+    #[serde(default, flatten)]
+    pub bad: crate::bad::BadArgs,
 }
 
 fn default_method() -> String {
@@ -144,6 +149,11 @@ pub fn run_from_config(config: BenchConfig) -> Result<RunReport> {
         .as_ref()
         .map(|v| Bytes::copy_from_slice(v.as_bytes()));
 
+    let bad = config
+        .bad
+        .validate(protocol, &method, body.is_some())?
+        .map(Arc::new);
+
     let request_config = Arc::new(RequestConfig {
         url: url.clone(),
         method,
@@ -182,6 +192,7 @@ pub fn run_from_config(config: BenchConfig) -> Result<RunReport> {
         warm_up_time,
         ramp_up_time,
         config.rps,
+        bad.clone(),
     );
 
     Ok(crate::metrics::merge_metrics(
@@ -201,6 +212,7 @@ pub fn run_from_config(config: BenchConfig) -> Result<RunReport> {
             .rps
             .map(|per_client| per_client * config.clients as f64),
         config.export_histograms,
+        bad.as_deref(),
     ))
 }
 

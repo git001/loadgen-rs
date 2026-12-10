@@ -7,6 +7,7 @@ use std::time::{Duration, Instant};
 
 use futures_util::stream::{FuturesUnordered, StreamExt};
 
+use crate::bad::{BadConfig, BadKind, LanePlan};
 use crate::driver::{
     Connection, ConnectionFactory, RequestConfig, RequestError, RequestResult, Retry,
 };
@@ -107,6 +108,7 @@ pub fn run_benchmark(
     warm_up_time: Duration,
     ramp_up_time: Duration,
     rps_limit: Option<f64>,
+    bad: Option<Arc<BadConfig>>,
 ) -> (Vec<WorkerMetrics>, Duration) {
     if clients == 0 {
         return (Vec::new(), Duration::ZERO);
@@ -159,6 +161,7 @@ pub fn run_benchmark(
     for worker_id in 0..workers {
         let factory = factory.clone();
         let config = request_config.clone();
+        let bad = bad.clone();
         let start_barrier = start_barrier.clone();
         let worker_clients = worker_clients[worker_id];
         let worker_budget = worker_budgets[worker_id];
@@ -187,6 +190,7 @@ pub fn run_benchmark(
                     worker_lane_base,
                     total_lanes,
                     rps_limit,
+                    bad,
                     start_barrier,
                 ))
             })
@@ -233,6 +237,7 @@ async fn run_worker_eventloop(
     worker_lane_base: usize,
     total_lanes: usize,
     rps_per_client: Option<f64>,
+    bad: Option<Arc<BadConfig>>,
     start_barrier: Arc<Barrier>,
 ) -> WorkerMetrics {
     let mut worker_metrics = WorkerMetrics::new();
@@ -315,6 +320,7 @@ async fn run_worker_eventloop(
         total_lanes,
         lanes_per_client,
         rps_per_client,
+        bad.as_deref(),
     )
     .await
 }
@@ -607,6 +613,7 @@ async fn run_h3_lane_once(
             tls_cipher: None,
             // HTTP/3 sends nothing again
             retries: 0,
+            bad: None,
         };
     }
     LaneCompletion {
@@ -619,6 +626,7 @@ async fn run_h3_lane_once(
         tls_protocol: None,
         tls_cipher: None,
         retries: 0,
+        bad: None,
     }
 }
 
@@ -691,6 +699,8 @@ struct LaneCompletion {
     /// How often the request was sent again as the server did not process
     /// it.
     retries: u32,
+    /// The fault the request was sent with (--bad-<name>).
+    bad: Option<BadKind>,
 }
 
 /// How long a lane waits before it sends a request the server did not
@@ -703,6 +713,7 @@ async fn run_lane_once(
     config: Arc<RequestConfig>,
     measuring: bool,
     mut conn: Option<Connection>,
+    bad: Option<BadKind>,
 ) -> LaneCompletion {
     let mut connect_us = None;
     let mut connect_addr = None;
@@ -765,6 +776,7 @@ async fn run_lane_once(
         tls_protocol,
         tls_cipher,
         retries,
+        bad,
     }
 }
 
@@ -785,8 +797,13 @@ async fn run_worker_loop(
     total_lanes: usize,
     lanes_per_client: usize,
     rps_per_client: Option<f64>,
+    bad: Option<&BadConfig>,
 ) -> WorkerMetrics {
     let lane_count = conns.len();
+    // None without --bad-<name>: one branch per request
+    let mut lane_plans: Option<Vec<LanePlan>> =
+        bad.map(|cfg| cfg.lane_plans(worker_lane_base, lane_count, lanes_per_client));
+    worker_metrics.bad = bad.map(|cfg| Box::new(cfg.new_summary()));
     let mut lane_busy = vec![false; lane_count];
     let mut lane_retry_at = vec![Instant::now(); lane_count];
     let lanes_per_client = lanes_per_client.max(1);
@@ -873,12 +890,19 @@ async fn run_worker_loop(
             }
             lane_busy[lane_idx] = true;
             let lane_conn = conns[lane_idx].take();
+            // only measured requests are disturbed (and counted)
+            let fault = if measuring {
+                lane_plans.as_mut().and_then(|plans| plans[lane_idx].draw())
+            } else {
+                None
+            };
             inflight.push(run_lane_once(
                 lane_idx,
                 factory.clone(),
                 config.clone(),
                 measuring,
                 lane_conn,
+                fault,
             ));
             scheduled_any = true;
             if tail_friendly {
@@ -935,6 +959,26 @@ async fn run_worker_loop(
         worker_metrics.record_tls_info(done.tls_protocol.as_deref(), done.tls_cipher.as_deref());
         let done_now = Instant::now();
         conns[done.lane_idx] = done.conn;
+
+        if let Some(kind) = done.bad {
+            // disturbed on purpose: counted apart, not as ok/err
+            worker_metrics.requests_completed += 1;
+            if let Some(summary) = worker_metrics.bad.as_mut() {
+                summary.record_sent(kind);
+            }
+            if done.result.is_err() {
+                conns[done.lane_idx] = None;
+            }
+            continue;
+        }
+        if done.measuring
+            && let Some(summary) = worker_metrics.bad.as_mut()
+            && lane_plans
+                .as_ref()
+                .is_some_and(|plans| !plans[done.lane_idx].is_bad())
+        {
+            summary.record_good(done.result.is_ok());
+        }
 
         match done.result {
             Ok(result) => {
