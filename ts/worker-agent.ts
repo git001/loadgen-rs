@@ -10,6 +10,11 @@
  *   GET  /status      → { status }
  *   POST /run         → RunReport (blocks until benchmark completes)
  *   POST /run-script  → ScriptRunResult (blocks until scenario completes)
+ *
+ * Security: no authentication, plain HTTP. Run it only in a trusted private
+ * network and listen on the private address (--listen <private-ip>:<port>):
+ * anyone who reaches the port can send load to any target and fetch URLs from
+ * inside the network. See docs/distributed-mode.md, "Security".
  */
 
 import { LoadgenFFI } from "./ffi.ts";

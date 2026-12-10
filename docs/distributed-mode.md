@@ -60,6 +60,34 @@ Environment variables for the example:
 | `THREADS` | `4` | Threads per worker |
 | `MAX_STREAMS` | `1` | Max H2/H3 streams per connection |
 
+## Security: trusted private network only
+
+The worker-agent has **no authentication** and speaks **plain HTTP**. It is meant to run
+in a trusted private network, reachable only by the controller. Anyone who can reach its
+port can:
+
+- send load from the workers to any target (`POST /run`): the workers become a DDoS relay;
+- fetch URLs from inside the worker's network and read the responses
+  (`POST /run-script` with `capture_body`), e.g. other hosts of the private network or
+  the cloud metadata service (`169.254.169.254`);
+- keep the workers busy so that real runs fail.
+
+It cannot run code of its own: scenarios are JSON.
+
+Requirements:
+
+- Run controller and workers in the same private network (or connect them by VPN or an
+  SSH tunnel).
+- Let the agent listen on the private address, not on every interface:
+  `--listen 10.0.1.10:9091` (Ansible: `worker_listen=<private IP>`; the default
+  `0.0.0.0` listens on the public address too).
+- Do not open the worker port to the internet. **The Terraform example does**:
+  `terraform/firewall.tf` allows it (and SSH) from `0.0.0.0/0`, and the Hetzner servers
+  get public addresses. Restrict `source_ips` to your controller, or drop the
+  worker-port rule when the controller is in the private network (Hetzner Cloud Firewalls
+  apply to the public interface only).
+- Stop the workers after the run (`ansible/stop-workers.yml`, `--stop-after`).
+
 ## Worker Agent
 
 The worker-agent is a Deno HTTP server exposing three endpoints:

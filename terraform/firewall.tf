@@ -1,7 +1,12 @@
 ##############################################################################
 # Firewall – Allow SSH + worker-agent port from anywhere
 #
-# Adjust source_ips to restrict access to your IP for production use.
+# WARNING: the worker-agent has no authentication. With these rules anyone on
+# the internet can use the workers to send load to any target. Restrict
+# source_ips to your controller's address, or remove the worker-port rule when
+# the controller reaches the workers over the private network (Hetzner Cloud
+# Firewalls filter the public interface only). See docs/distributed-mode.md,
+# "Security".
 ##############################################################################
 
 resource "hcloud_firewall" "worker" {
