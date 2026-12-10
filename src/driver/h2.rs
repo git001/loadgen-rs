@@ -7,8 +7,8 @@ use tokio::net::{TcpSocket, TcpStream};
 use tokio_rustls::TlsConnector;
 
 use super::{
-    IpVersion, RequestConfig, RequestError, RequestResult, TlsInfo, maybe_enable_tcp_quickack,
-    tls_info_from_rustls_conn,
+    IpVersion, RequestConfig, RequestError, RequestResult, Retry, TlsInfo,
+    maybe_enable_tcp_quickack, tls_info_from_rustls_conn,
 };
 
 trait IoStream: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send {}
@@ -83,15 +83,15 @@ impl H2Connection {
             let (response_fut, mut send_stream) = self
                 .sender
                 .send_request(request, end_of_stream)
-                .map_err(classify_h2_error)?;
+                .map_err(classify_h2_stream_error)?;
 
             if let Some(body) = request_body {
                 send_stream
                     .send_data(body.clone(), true)
-                    .map_err(classify_h2_error)?;
+                    .map_err(classify_h2_stream_error)?;
             }
 
-            let response = response_fut.await.map_err(classify_h2_error)?;
+            let response = response_fut.await.map_err(classify_h2_stream_error)?;
             let ttfb = start.elapsed();
             let status = response.status().as_u16();
             let mut recv = response.into_body();
@@ -101,14 +101,14 @@ impl H2Connection {
             // of too-frequent WINDOW_UPDATE signaling on high-throughput runs.
             let mut pending_release = 0usize;
             while let Some(chunk) = recv.data().await {
-                let chunk = chunk.map_err(classify_h2_error)?;
+                let chunk = chunk.map_err(classify_h2_stream_error)?;
                 let len = chunk.len();
                 bytes_in += len as u64;
                 pending_release = pending_release.saturating_add(len);
                 if pending_release >= H2_RELEASE_BATCH_BYTES {
                     recv.flow_control()
                         .release_capacity(pending_release)
-                        .map_err(classify_h2_error)?;
+                        .map_err(classify_h2_stream_error)?;
                     pending_release = 0;
                 }
             }
@@ -116,7 +116,7 @@ impl H2Connection {
             if pending_release > 0 {
                 recv.flow_control()
                     .release_capacity(pending_release)
-                    .map_err(classify_h2_error)?;
+                    .map_err(classify_h2_stream_error)?;
             }
 
             let latency = start.elapsed();
@@ -300,6 +300,20 @@ fn estimate_h2_request_size(config: &RequestConfig) -> u64 {
         size += 9 + body.len() as u64; // DATA frame overhead + body
     }
     size
+}
+
+/// An error of a stream: one the server did not process may be sent again
+/// (RFC 9113 8.7); any other is classified by its text.
+fn classify_h2_stream_error(e: h2::Error) -> RequestError {
+    if e.is_go_away() && e.is_remote() {
+        // the h2 crate gives this to the streams above the last one the
+        // GOAWAY names
+        return RequestError::unprocessed(e.to_string(), Retry::NewConnection);
+    }
+    if e.reason() == Some(h2::Reason::REFUSED_STREAM) {
+        return RequestError::unprocessed(e.to_string(), Retry::SameConnection);
+    }
+    classify_h2_error(e)
 }
 
 fn classify_h2_error<E: std::fmt::Display>(e: E) -> RequestError {

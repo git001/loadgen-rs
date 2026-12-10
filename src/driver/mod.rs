@@ -37,6 +37,23 @@ pub struct RequestResult {
 pub struct RequestError {
     pub class: ErrorClass,
     pub message: String,
+    /// Whether the request may be sent again (RFC 9113 8.7).
+    pub retry: Retry,
+}
+
+/// Whether a failed request was never processed by the server, so that it
+/// may be sent again, and where.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum Retry {
+    /// The request may have been processed: it is not sent again.
+    #[default]
+    No,
+    /// The server refused the stream (`REFUSED_STREAM`): again on the same
+    /// connection.
+    SameConnection,
+    /// The stream was above the last one a `GOAWAY` names: again on a new
+    /// connection.
+    NewConnection,
 }
 
 impl std::fmt::Display for RequestError {
@@ -52,6 +69,7 @@ impl RequestError {
         Self {
             class: ErrorClass::Connect,
             message: msg.into(),
+            retry: Retry::No,
         }
     }
 
@@ -59,6 +77,7 @@ impl RequestError {
         Self {
             class: ErrorClass::Tls,
             message: msg.into(),
+            retry: Retry::No,
         }
     }
 
@@ -66,6 +85,7 @@ impl RequestError {
         Self {
             class: ErrorClass::Timeout,
             message: msg.into(),
+            retry: Retry::No,
         }
     }
 
@@ -73,6 +93,17 @@ impl RequestError {
         Self {
             class: ErrorClass::Http,
             message: msg.into(),
+            retry: Retry::No,
+        }
+    }
+
+    /// A request the server did not process, which may be sent again as
+    /// `retry` says; counted as an HTTP error if it is not.
+    pub fn unprocessed(msg: impl Into<String>, retry: Retry) -> Self {
+        Self {
+            class: ErrorClass::Http,
+            message: msg.into(),
+            retry,
         }
     }
 }
@@ -86,6 +117,9 @@ pub struct RequestConfig {
     pub body: Option<Bytes>,
     pub request_timeout: Duration,
     pub tail_friendly: bool,
+    /// How often a request the server did not process is sent again; 0
+    /// counts it as failed, as h2load does.
+    pub retry_refused: u32,
 }
 
 #[derive(Debug, Clone, Default)]

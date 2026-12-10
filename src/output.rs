@@ -230,6 +230,12 @@ pub fn print_summary(report: &RunReport) {
             report.err_connect, report.err_tls, report.err_timeout, report.err_http,
         );
     }
+    if report.refused_retries > 0 {
+        println!(
+            "Retried:          {} (not processed by the server: REFUSED_STREAM, above GOAWAY)",
+            report.refused_retries
+        );
+    }
     if !report.status_counts.is_empty() {
         println!(
             "Status classes:   2xx={} 3xx={} 4xx={} 5xx={}",
@@ -358,6 +364,7 @@ mod tests {
             err_tls: 0,
             err_timeout: 0,
             err_http: 0,
+            refused_retries: 0,
             elapsed_s: 1.0,
             latency_hist_b64: None,
             ttfb_hist_b64: None,

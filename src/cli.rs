@@ -65,6 +65,13 @@ pub struct Cli {
     #[arg(long = "request-timeout", default_value = "30s", value_parser = parse_duration)]
     pub request_timeout: Duration,
 
+    /// Send a request again, at most this often, when the server did not
+    /// process it (HTTP/2 REFUSED_STREAM, or a stream above the last one
+    /// a GOAWAY names; RFC 9113 8.7), as browsers do. 0 counts it as
+    /// failed, as h2load does.
+    #[arg(long = "retry-refused", default_value_t = 0)]
+    pub retry_refused: u32,
+
     /// Enable TCP_QUICKACK on Linux for H1/H2 sockets (best-effort)
     #[arg(long = "tcp-quickack")]
     pub tcp_quickack: bool,

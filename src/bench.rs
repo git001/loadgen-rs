@@ -65,6 +65,9 @@ pub struct BenchConfig {
     pub connect_timeout_s: f64,
     #[serde(default = "default_request_timeout_s")]
     pub request_timeout_s: f64,
+    /// As `--retry-refused`.
+    #[serde(default)]
+    pub retry_refused: u32,
     #[serde(default)]
     pub rps: Option<f64>,
     #[serde(default)]
@@ -148,6 +151,7 @@ pub fn run_from_config(config: BenchConfig) -> Result<RunReport> {
         body,
         request_timeout: duration_from_secs("request_timeout_s", config.request_timeout_s)?,
         tail_friendly: config.tail_friendly,
+        retry_refused: config.retry_refused,
     });
 
     let factory = Arc::new(build_factory(&config, protocol, &url)?);

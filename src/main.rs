@@ -65,6 +65,7 @@ async fn async_main(cli: Cli, protocol: Protocol, url: http::Uri) -> Result<()> 
         body,
         request_timeout: cli.request_timeout,
         tail_friendly: cli.tail_friendly,
+        retry_refused: cli.retry_refused,
     });
 
     // Build connection factory based on protocol

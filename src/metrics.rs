@@ -23,6 +23,8 @@ pub struct WorkerMetrics {
     pub err_tls: u64,
     pub err_timeout: u64,
     pub err_http: u64,
+    /// Requests sent again as the server did not process them.
+    pub refused_retries: u64,
     pub bytes_in: u64,
     pub bytes_out: u64,
     pub connect_v4_count: u64,
@@ -54,6 +56,7 @@ impl WorkerMetrics {
             err_tls: 0,
             err_timeout: 0,
             err_http: 0,
+            refused_retries: 0,
             bytes_in: 0,
             bytes_out: 0,
             connect_v4_count: 0,
@@ -216,6 +219,10 @@ pub struct RunReport {
     pub err_tls: u64,
     pub err_timeout: u64,
     pub err_http: u64,
+    /// Requests sent again as the server did not process them
+    /// (`--retry-refused`); added later, absent in older reports.
+    #[serde(default)]
+    pub refused_retries: u64,
 
     // Actual elapsed time
     pub elapsed_s: f64,
@@ -286,6 +293,7 @@ pub fn merge_metrics(
     let mut err_tls = 0u64;
     let mut err_timeout = 0u64;
     let mut err_http = 0u64;
+    let mut refused_retries = 0u64;
     let mut bytes_in = 0u64;
     let mut bytes_out = 0u64;
     let mut connect_v4_count = 0u64;
@@ -306,6 +314,7 @@ pub fn merge_metrics(
         err_tls += w.err_tls;
         err_timeout += w.err_timeout;
         err_http += w.err_http;
+        refused_retries += w.refused_retries;
         bytes_in += w.bytes_in;
         bytes_out += w.bytes_out;
         connect_v4_count += w.connect_v4_count;
@@ -431,6 +440,7 @@ pub fn merge_metrics(
         err_tls,
         err_timeout,
         err_http,
+        refused_retries,
         elapsed_s,
         latency_hist_b64: if export_histograms {
             serialize_histogram_b64(&latency)
@@ -484,6 +494,7 @@ pub fn merge_distributed_reports(reports: Vec<RunReport>) -> Result<RunReport, S
     let mut err_tls = 0u64;
     let mut err_timeout = 0u64;
     let mut err_http = 0u64;
+    let mut refused_retries = 0u64;
     let mut bytes_in = 0u64;
     let mut bytes_out = 0u64;
     let mut connect_v4_count = 0u64;
@@ -530,6 +541,7 @@ pub fn merge_distributed_reports(reports: Vec<RunReport>) -> Result<RunReport, S
         err_tls += r.err_tls;
         err_timeout += r.err_timeout;
         err_http += r.err_http;
+        refused_retries += r.refused_retries;
         bytes_in += r.bytes_in;
         bytes_out += r.bytes_out;
         connect_v4_count += r.connect_v4_count;
@@ -651,6 +663,7 @@ pub fn merge_distributed_reports(reports: Vec<RunReport>) -> Result<RunReport, S
         err_tls,
         err_timeout,
         err_http,
+        refused_retries,
         elapsed_s,
         latency_hist_b64: None,
         ttfb_hist_b64: None,

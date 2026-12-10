@@ -7,7 +7,9 @@ use std::time::{Duration, Instant};
 
 use futures_util::stream::{FuturesUnordered, StreamExt};
 
-use crate::driver::{Connection, ConnectionFactory, RequestConfig, RequestError, RequestResult};
+use crate::driver::{
+    Connection, ConnectionFactory, RequestConfig, RequestError, RequestResult, Retry,
+};
 use crate::metrics::{ErrorClass, WorkerMetrics};
 
 static FIRST_REQUEST_ERROR_LOGGED: Once = Once::new();
@@ -598,6 +600,8 @@ async fn run_h3_lane_once(
             connect_addr: None,
             tls_protocol: None,
             tls_cipher: None,
+            // HTTP/3 sends nothing again
+            retries: 0,
         };
     }
     LaneCompletion {
@@ -609,6 +613,7 @@ async fn run_h3_lane_once(
         connect_addr: None,
         tls_protocol: None,
         tls_cipher: None,
+        retries: 0,
     }
 }
 
@@ -631,6 +636,7 @@ fn merge_worker_metrics(into: &mut WorkerMetrics, mut from: WorkerMetrics) {
     into.err_tls += from.err_tls;
     into.err_timeout += from.err_timeout;
     into.err_http += from.err_http;
+    into.refused_retries += from.refused_retries;
     into.bytes_in += from.bytes_in;
     into.bytes_out += from.bytes_out;
     into.connect_v4_count += from.connect_v4_count;
@@ -665,7 +671,14 @@ struct LaneCompletion {
     connect_addr: Option<SocketAddr>,
     tls_protocol: Option<String>,
     tls_cipher: Option<String>,
+    /// How often the request was sent again as the server did not process
+    /// it.
+    retries: u32,
 }
+
+/// How long a lane waits before it sends a request the server did not
+/// process again.
+const REFUSED_RETRY_DELAY: Duration = Duration::from_millis(10);
 
 async fn run_lane_once(
     lane_idx: usize,
@@ -678,40 +691,43 @@ async fn run_lane_once(
     let mut connect_addr = None;
     let mut tls_protocol = None;
     let mut tls_cipher = None;
+    let mut retries = 0u32;
 
-    if conn.is_none() {
-        let connect_start = Instant::now();
-        match factory.create_connection().await {
-            Ok(mut c) => {
-                c.prepare_request_template(&config);
-                connect_us = Some(connect_start.elapsed().as_micros() as u64);
-                connect_addr = Some(c.remote_addr());
-                if let Some(info) = c.tls_info() {
-                    tls_protocol = info.protocol.clone();
-                    tls_cipher = info.cipher.clone();
+    let result = loop {
+        if conn.is_none() {
+            let connect_start = Instant::now();
+            match factory.create_connection().await {
+                Ok(mut c) => {
+                    c.prepare_request_template(&config);
+                    connect_us = Some(connect_start.elapsed().as_micros() as u64);
+                    connect_addr = Some(c.remote_addr());
+                    if let Some(info) = c.tls_info() {
+                        tls_protocol = info.protocol.clone();
+                        tls_cipher = info.cipher.clone();
+                    }
+                    conn = Some(c);
                 }
-                conn = Some(c);
-            }
-            Err(e) => {
-                return LaneCompletion {
-                    lane_idx,
-                    conn: None,
-                    result: Err(e),
-                    measuring,
-                    connect_us,
-                    connect_addr,
-                    tls_protocol,
-                    tls_cipher,
-                };
+                Err(e) => break Err(e),
             }
         }
-    }
 
-    let result = conn
-        .as_mut()
-        .expect("lane connection should be available")
-        .send_request(&config)
-        .await;
+        let result = conn
+            .as_mut()
+            .expect("lane connection should be available")
+            .send_request(&config)
+            .await;
+        match &result {
+            // the server did not process it: sent again, as a browser does
+            Err(e) if e.retry != Retry::No && retries < config.retry_refused => {
+                retries += 1;
+                if e.retry == Retry::NewConnection {
+                    conn = None;
+                }
+                tokio::time::sleep(REFUSED_RETRY_DELAY).await;
+            }
+            Ok(..) | Err(..) => break result,
+        }
+    };
 
     if result.is_err() {
         conn = None;
@@ -726,6 +742,7 @@ async fn run_lane_once(
         connect_addr,
         tls_protocol,
         tls_cipher,
+        retries,
     }
 }
 
@@ -887,6 +904,9 @@ async fn run_worker_loop(
         };
 
         lane_busy[done.lane_idx] = false;
+        if done.measuring {
+            worker_metrics.refused_retries += u64::from(done.retries);
+        }
         if let Some(connect_us) = done.connect_us {
             worker_metrics.record_connect(connect_us, done.connect_addr);
         }
