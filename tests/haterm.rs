@@ -1,0 +1,358 @@
+//! Integration tests against HATerm, HAProxy's dummy HTTP server for
+//! benchmarks (HTTP/1.1, HTTP/2, HTTP/3; clear and TLS). Its request
+//! parameters (`?s=` size, `C=1` close, `t=` delay, `Q=` status codes, …)
+//! produce the cases loadgen-rs must count correctly.
+//!
+//! The tests run only when `HATERM_IMAGE` names a HATerm container image with
+//! QUIC (e.g. built from server-benchmark's `Containerfile-hap-haterm`);
+//! otherwise each test prints a note and passes. Environment:
+//!
+//! - `HATERM_IMAGE`: image, e.g. `localhost/haterm:awslc-quic`
+//! - `HATERM_PODMAN`: command that runs podman (default `podman`), e.g.
+//!   `flatpak-spawn --host podman` inside a Flatpak
+//! - `HATERM_BASE_PORT`: first port (default 19000). Each HATerm instance
+//!   takes the next two ports (clear, TLS + QUIC): HATerm binds with
+//!   SO_REUSEPORT, so a port used twice would not fail but mix the servers.
+//!
+//! ```text
+//! HATERM_IMAGE=localhost/haterm:awslc-quic cargo test --test haterm
+//! ```
+
+use std::net::{SocketAddr, TcpStream};
+use std::process::{Command, Stdio};
+use std::sync::atomic::{AtomicU16, Ordering};
+use std::time::{Duration, Instant};
+
+use loadgen_rs::metrics::RunReport;
+use loadgen_rs::{BenchConfig, run_from_config};
+use serde_json::{Value, json};
+
+/// Port offset of the next HATerm instance (two ports each).
+static NEXT_PORT_OFFSET: AtomicU16 = AtomicU16::new(0);
+
+/// A running HATerm container; removed on drop.
+struct Haterm {
+    podman: Vec<String>,
+    name: String,
+    clear_port: u16,
+    tls_port: u16,
+}
+
+impl Haterm {
+    /// Starts HATerm, or `None` (test skipped) when `HATERM_IMAGE` is unset.
+    /// `global` / `frontend`: extra HAProxy config lines (`HATERM_GLOBAL`,
+    /// `HATERM_FRONTEND` of the image).
+    fn start(global: Option<&str>, frontend: Option<&str>) -> Option<Self> {
+        let Ok(image) = std::env::var("HATERM_IMAGE") else {
+            eprintln!("HATERM_IMAGE not set: HATerm integration test skipped");
+            return None;
+        };
+        let podman: Vec<String> = std::env::var("HATERM_PODMAN")
+            .unwrap_or_else(|_| "podman".to_string())
+            .split_whitespace()
+            .map(str::to_string)
+            .collect();
+        let base: u16 = std::env::var("HATERM_BASE_PORT")
+            .ok()
+            .map(|v| v.parse().expect("HATERM_BASE_PORT must be a port number"))
+            .unwrap_or(19000);
+        let offset = NEXT_PORT_OFFSET.fetch_add(2, Ordering::Relaxed);
+        let clear_port = base.checked_add(offset).expect("ports exhausted");
+        let tls_port = clear_port.checked_add(1).expect("ports exhausted");
+        let name = format!("loadgen-it-{}-{clear_port}", std::process::id());
+
+        let mut args: Vec<String> = ["run", "-d", "--rm", "--network", "host", "--name"]
+            .iter()
+            .map(|s| s.to_string())
+            .collect();
+        args.push(name.clone());
+        args.push("-e".into());
+        args.push(format!("HATERM_LISTEN=127.0.0.1:{clear_port}:{tls_port}"));
+        if let Some(line) = global {
+            args.push("-e".into());
+            args.push(format!("HATERM_GLOBAL={line}"));
+        }
+        if let Some(line) = frontend {
+            args.push("-e".into());
+            args.push(format!("HATERM_FRONTEND={line}"));
+        }
+        args.push(image);
+
+        let status = Command::new(&podman[0])
+            .args(&podman[1..])
+            .args(&args)
+            .stdout(Stdio::null())
+            .status()
+            .expect("run podman (HATERM_PODMAN)");
+        assert!(status.success(), "podman run {args:?} failed: {status}");
+
+        let haterm = Self {
+            podman,
+            name,
+            clear_port,
+            tls_port,
+        };
+        haterm.wait_ready();
+        Some(haterm)
+    }
+
+    /// Waits until both TCP ports accept connections (QUIC binds with them).
+    fn wait_ready(&self) {
+        let deadline = Instant::now() + Duration::from_secs(15);
+        for port in [self.clear_port, self.tls_port] {
+            let addr = SocketAddr::from(([127, 0, 0, 1], port));
+            while TcpStream::connect_timeout(&addr, Duration::from_millis(200)).is_err() {
+                assert!(
+                    Instant::now() < deadline,
+                    "HATerm {} not listening on {addr}",
+                    self.name
+                );
+                std::thread::sleep(Duration::from_millis(100));
+            }
+        }
+    }
+
+    fn clear_url(&self, query: &str) -> String {
+        format!("http://127.0.0.1:{}/?{query}", self.clear_port)
+    }
+
+    fn tls_url(&self, query: &str) -> String {
+        format!("https://127.0.0.1:{}/?{query}", self.tls_port)
+    }
+}
+
+impl Drop for Haterm {
+    fn drop(&mut self) {
+        let result = Command::new(&self.podman[0])
+            .args(&self.podman[1..])
+            .args(["rm", "-f", "-t", "0", &self.name])
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status();
+        match result {
+            Ok(status) if status.success() => {}
+            other => eprintln!("could not remove container {}: {other:?}", self.name),
+        }
+    }
+}
+
+/// Runs loadgen-rs with `base` plus `extra` (JSON objects, as the FFI takes).
+fn run(base: Value, extra: Value) -> RunReport {
+    let mut config = base;
+    let fields = config.as_object_mut().expect("config is an object");
+    for (key, value) in extra.as_object().expect("extra is an object") {
+        fields.insert(key.clone(), value.clone());
+    }
+    let config: BenchConfig = serde_json::from_value(config).expect("valid BenchConfig");
+    run_from_config(config).expect("run_from_config")
+}
+
+fn assert_all_ok(r: &RunReport, n: u64) {
+    assert_eq!(r.requests_started, n, "started: {r:?}");
+    assert_eq!(r.requests_completed, n, "completed: {r:?}");
+    assert_eq!(r.ok, n, "ok: {r:?}");
+    assert_eq!(r.err_total, 0, "errors: {r:?}");
+}
+
+#[test]
+fn h1_clear_counts_requests_bytes_and_connections() {
+    let Some(ht) = Haterm::start(None, None) else {
+        return;
+    };
+    let r = run(
+        json!({"url": ht.clear_url("s=1k"), "protocol": "h1"}),
+        json!({"requests": 50, "clients": 4}),
+    );
+    assert_all_ok(&r, 50);
+    assert_eq!(r.proto, "h1");
+    assert_eq!(r.bytes_in, 50 * 1024);
+    assert_eq!(r.status_counts.get(&200), Some(&50));
+    assert_eq!(
+        r.connect_v4_count, 4,
+        "one keep-alive connection per client"
+    );
+    assert_eq!(r.tls_protocol, None);
+}
+
+#[test]
+fn h1_h2_h3_over_tls() {
+    let Some(ht) = Haterm::start(None, None) else {
+        return;
+    };
+    for (protocol, clients, streams, n) in [("h1", 2, 1, 40), ("h2", 2, 8, 400), ("h3", 2, 4, 200)]
+    {
+        let r = run(
+            json!({"url": ht.tls_url("s=4k"), "protocol": protocol, "insecure": true}),
+            json!({"requests": n, "clients": clients, "max_streams": streams}),
+        );
+        assert_all_ok(&r, n);
+        assert_eq!(r.proto, protocol);
+        assert_eq!(r.bytes_in, n * 4096, "{protocol}");
+        assert_eq!(r.tls_protocol.as_deref(), Some("TLSv1.3"), "{protocol}");
+        assert_eq!(
+            r.connect_v4_count, clients as u64,
+            "{protocol}: one connection per client"
+        );
+    }
+}
+
+#[test]
+fn tls_untrusted_certificate_fails_each_request_once() {
+    let Some(ht) = Haterm::start(None, None) else {
+        return;
+    };
+    // HATerm's generated certificate is not trusted: every request fails
+    // with a TLS error, counted once (not once more for the connection made
+    // ahead of the run), and the run ends after -n requests.
+    for protocol in ["h1", "h2"] {
+        let r = run(
+            json!({"url": ht.tls_url("s=1"), "protocol": protocol}),
+            json!({"requests": 5, "clients": 2}),
+        );
+        assert_eq!(r.requests_started, 5, "{protocol}: {r:?}");
+        assert_eq!(r.requests_completed, 5, "{protocol}: {r:?}");
+        assert_eq!(r.err_tls, 5, "{protocol}: {r:?}");
+        assert_eq!(r.ok, 0, "{protocol}");
+    }
+}
+
+#[test]
+fn h1_connection_close_reconnects_without_errors() {
+    let Some(ht) = Haterm::start(None, None) else {
+        return;
+    };
+    // C=1: "Connection: close" on every response
+    let r = run(
+        json!({"url": ht.clear_url("s=1k&C=1"), "protocol": "h1"}),
+        json!({"requests": 30, "clients": 2}),
+    );
+    assert_all_ok(&r, 30);
+    assert_eq!(r.connect_v4_count, 30, "a new connection per request");
+}
+
+#[test]
+fn h1_random_close_reconnects_without_errors() {
+    let Some(ht) = Haterm::start(None, None) else {
+        return;
+    };
+    // Y=500: close after 50 % of the responses
+    let r = run(
+        json!({"url": ht.clear_url("s=1k&Y=500"), "protocol": "h1"}),
+        json!({"requests": 200, "clients": 4}),
+    );
+    assert_all_ok(&r, 200);
+    assert!(r.connect_v4_count > 4 && r.connect_v4_count < 200, "{r:?}");
+}
+
+#[test]
+fn h1_chunked_and_close_delimited_bodies() {
+    let Some(ht) = Haterm::start(None, None) else {
+        return;
+    };
+    // k=1: chunked; b=0: no content-length, the body ends with the connection
+    for query in ["s=2k&k=1", "s=2k&b=0"] {
+        let r = run(
+            json!({"url": ht.clear_url(query), "protocol": "h1"}),
+            json!({"requests": 50, "clients": 2}),
+        );
+        assert_all_ok(&r, 50);
+        assert_eq!(r.bytes_in, 50 * 2048, "{query}");
+    }
+}
+
+#[test]
+fn status_codes_are_ok_and_counted_by_class() {
+    let Some(ht) = Haterm::start(None, None) else {
+        return;
+    };
+    // Q=: 200 and 503 at random, half each. ok counts complete responses,
+    // whatever their status (as h2load); errors are transport failures.
+    let r = run(
+        json!({"url": ht.clear_url("s=1&Q=200:50:503:50"), "protocol": "h1"}),
+        json!({"requests": 200, "clients": 2}),
+    );
+    assert_all_ok(&r, 200);
+    assert_eq!(r.status_2xx + r.status_5xx, 200, "{r:?}");
+    assert!(r.status_2xx > 0 && r.status_5xx > 0, "{r:?}");
+    assert_eq!(r.status_counts.get(&503), Some(&r.status_5xx));
+}
+
+#[test]
+fn request_timeout_counts_timeouts() {
+    let Some(ht) = Haterm::start(None, None) else {
+        return;
+    };
+    // t=2000: the response comes after 2 s, the timeout is 300 ms
+    for (protocol, url) in [("h1", ht.clear_url("t=2000")), ("h3", ht.tls_url("t=2000"))] {
+        let r = run(
+            json!({"url": url, "protocol": protocol, "insecure": true}),
+            json!({"requests": 4, "clients": 2, "request_timeout_s": 0.3}),
+        );
+        assert_eq!(r.requests_completed, 4, "{protocol}: {r:?}");
+        assert_eq!(r.err_timeout, 4, "{protocol}: {r:?}");
+        assert_eq!(r.ok, 0, "{protocol}");
+    }
+}
+
+#[test]
+fn h2_graceful_goaway_is_retried_with_retry_refused() {
+    // HAProxy sends a graceful GOAWAY (NO_ERROR) after 50 streams per
+    // connection and refuses the streams above it (REFUSED_STREAM)
+    let Some(ht) = Haterm::start(Some("tune.h2.fe.max-total-streams 50"), None) else {
+        return;
+    };
+    let base = json!({"url": ht.tls_url("s=1k"), "protocol": "h2", "insecure": true});
+    let load = json!({"requests": 400, "clients": 2, "max_streams": 8});
+
+    let without = run(base.clone(), load.clone());
+    assert_eq!(without.requests_completed, 400);
+    assert!(
+        without.err_total > 0,
+        "streams above the GOAWAY fail: {without:?}"
+    );
+    assert_eq!(without.refused_retries, 0);
+
+    let mut load_retry = load;
+    load_retry["retry_refused"] = json!(3);
+    let with = run(base, load_retry);
+    assert_all_ok(&with, 400);
+    assert!(with.refused_retries > 0, "{with:?}");
+}
+
+#[test]
+fn h1_idle_keepalive_close_is_retried_with_retry_refused() {
+    // HAProxy closes keep-alive connections idle for 300 ms without
+    // "Connection: close"; the client sends every 500 ms (rps 2 per client)
+    let Some(ht) = Haterm::start(None, Some("timeout client 300ms")) else {
+        return;
+    };
+    let base = json!({"url": ht.clear_url("s=1k"), "protocol": "h1"});
+    let load = json!({"requests": 0, "duration_s": 3.0, "clients": 1, "rps": 2.0});
+
+    let without = run(base.clone(), load.clone());
+    assert!(
+        without.err_total > 0,
+        "requests on closed connections fail: {without:?}"
+    );
+
+    let mut load_retry = load;
+    load_retry["retry_refused"] = json!(1);
+    let with = run(base, load_retry);
+    assert_eq!(with.err_total, 0, "{with:?}");
+    assert!(with.refused_retries > 0, "{with:?}");
+    assert_eq!(with.ok, with.requests_completed);
+}
+
+#[test]
+fn h1_post_is_not_retried_after_idle_close() {
+    // as above, but POST is not idempotent: never sent again
+    let Some(ht) = Haterm::start(None, Some("timeout client 300ms")) else {
+        return;
+    };
+    let r = run(
+        json!({"url": ht.clear_url("s=1k"), "protocol": "h1", "method": "POST", "body": "x=1"}),
+        json!({"requests": 0, "duration_s": 3.0, "clients": 1, "rps": 2.0, "retry_refused": 3}),
+    );
+    assert_eq!(r.refused_retries, 0, "{r:?}");
+    assert!(r.err_total > 0, "{r:?}");
+}

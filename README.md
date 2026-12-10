@@ -133,6 +133,24 @@ loadgen-rs -n 0 -D 10s -c 4 -t 2 --alpn-list=h3 https://localhost:8443/
 cargo build --release
 ```
 
+## Tests
+
+```bash
+cargo test --workspace
+```
+
+Integration tests (`tests/haterm.rs`) run H1/H2/H3, clear and TLS, against
+[HATerm](https://github.com/haproxy/haproxy/blob/master/doc/haterm.txt), HAProxy's dummy
+HTTP server for benchmarks: connection close, chunked and close-delimited bodies, status
+codes, timeouts, untrusted certificates, `--retry-refused` with graceful GOAWAY and idle
+keep-alive close. They need a HATerm container image with QUIC and are skipped without it:
+
+```bash
+HATERM_IMAGE=localhost/haterm:awslc-quic cargo test --release --test haterm
+# inside a Flatpak: HATERM_PODMAN="flatpak-spawn --host podman"
+# ports: HATERM_BASE_PORT (default 19000), two per HATerm instance, counted up
+```
+
 ## Usage
 
 ```bash
