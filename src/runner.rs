@@ -1,3 +1,4 @@
+use std::collections::VecDeque;
 use std::net::SocketAddr;
 use std::sync::Arc;
 use std::sync::Barrier;
@@ -973,7 +974,6 @@ async fn run_worker_loop(
     let mut lane_plans: Option<Vec<LanePlan>> =
         bad.map(|cfg| cfg.lane_plans(worker_lane_base, lane_count, lanes_per_client));
     worker_metrics.bad = bad.map(|cfg| Box::new(cfg.new_summary()));
-    let mut lane_busy = vec![false; lane_count];
     let mut lane_retry_at = vec![Instant::now(); lane_count];
     let worker_clients = lane_count.div_ceil(lanes_per_client);
     let mut rps_pacers = rps_per_client.map(|rate| {
@@ -997,7 +997,20 @@ async fn run_worker_loop(
     let sample = metrics_sample as u64;
     let mut ok_seq: u64 = 0;
     let mut inflight = FuturesUnordered::new();
-    let mut lane_cursor = 0usize;
+    // Idle lanes, in the order they get their next request (FIFO).
+    // Scheduling takes lanes from the front until none is left or a limit
+    // (budget, --rps) stops it; a finished lane goes to the back. Lanes that
+    // wait for their ramp-up start or for CONNECT_RETRY_DELAY after a failed
+    // connect are in `waiting_lanes` (usually empty) and move over when due.
+    let mut ready_lanes: VecDeque<usize> = VecDeque::with_capacity(lane_count);
+    let mut waiting_lanes: Vec<usize> = Vec::new();
+    for (lane_idx, start_offset) in lane_start_offsets.iter().enumerate() {
+        if start_offset.is_zero() {
+            ready_lanes.push_back(lane_idx);
+        } else {
+            waiting_lanes.push(lane_idx);
+        }
+    }
     let mut budget_remaining = worker_budget;
     let mut budget_exhausted = !is_duration_mode && budget_remaining == 0;
     let deadline_sleep =
@@ -1014,22 +1027,20 @@ async fn run_worker_loop(
             break;
         }
 
+        if !waiting_lanes.is_empty() {
+            waiting_lanes.retain(|&lane_idx| {
+                let due = elapsed >= lane_start_offsets[lane_idx] && now >= lane_retry_at[lane_idx];
+                if due {
+                    ready_lanes.push_back(lane_idx);
+                }
+                !due
+            });
+        }
+
         let mut scheduled_any = false;
         let mut rps_blocked_client = None;
-        for _lane_step in 0..lane_count {
-            let lane_idx = lane_cursor;
-            lane_cursor = (lane_cursor + 1) % lane_count;
+        while let Some(lane_idx) = ready_lanes.pop_front() {
             let client_idx = lane_idx / lanes_per_client;
-
-            if lane_busy[lane_idx] {
-                continue;
-            }
-            if elapsed < lane_start_offsets[lane_idx] {
-                continue;
-            }
-            if now < lane_retry_at[lane_idx] {
-                continue;
-            }
 
             let measuring = elapsed >= measure_starts_in;
             maybe_activate_client_pacer(
@@ -1041,7 +1052,8 @@ async fn run_worker_loop(
             );
             if measuring && !is_duration_mode && budget_remaining == 0 {
                 budget_exhausted = true;
-                continue;
+                ready_lanes.push_front(lane_idx);
+                break;
             }
 
             if measuring
@@ -1050,6 +1062,7 @@ async fn run_worker_loop(
                 && !pacer.try_acquire(now)
             {
                 rps_blocked_client = Some(client_idx);
+                ready_lanes.push_front(lane_idx);
                 break;
             }
 
@@ -1059,7 +1072,6 @@ async fn run_worker_loop(
             if measuring {
                 worker_metrics.requests_started += 1;
             }
-            lane_busy[lane_idx] = true;
             let lane_conn = conns[lane_idx].take();
             // only measured requests are disturbed (and counted)
             let fault = if measuring {
@@ -1124,7 +1136,8 @@ async fn run_worker_loop(
                 .expect("inflight lane future should exist"),
         };
 
-        lane_busy[done.lane_idx] = false;
+        // idle again; after a failed connect it waits (below)
+        ready_lanes.push_back(done.lane_idx);
         if done.measuring {
             worker_metrics.refused_retries += u64::from(done.retries);
         }
@@ -1198,6 +1211,11 @@ async fn run_worker_loop(
                 conns[done.lane_idx] = None;
                 if matches!(e.class, ErrorClass::Connect | ErrorClass::Tls) {
                     lane_retry_at[done.lane_idx] = Instant::now() + CONNECT_RETRY_DELAY;
+                    // pushed last above: wait instead
+                    if ready_lanes.back() == Some(&done.lane_idx) {
+                        ready_lanes.pop_back();
+                    }
+                    waiting_lanes.push(done.lane_idx);
                 }
             }
         }
