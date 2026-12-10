@@ -181,7 +181,7 @@ loadgen-rs -n 100 -c 4 -k --alpn-list=h2 https://self-signed.example.com/
 | `-6, --v6` | Force IPv6 for DNS resolution/connect | false |
 | `--connect-timeout <dur>` | Connection timeout | 10s |
 | `--request-timeout <dur>` | Per-request timeout | 30s |
-| `--retry-refused <N>` | Resend a request the server did not process up to N times: H2 `REFUSED_STREAM` or a stream above `GOAWAY` (RFC 9113 8.7); H1 an idempotent request on an idle connection (kept alive, or made ahead) the server closed before responding (RFC 9110 9.2.2). 0 counts it as failed, as h2load does | 0 |
+| `--retry-refused <N>` | Resend a request the server did not process up to N times: on a new connection; H2 `REFUSED_STREAM`, a stream above a graceful (`NO_ERROR`) `GOAWAY`, or one that could not be opened (RFC 9113 8.7); H1 an idempotent request on an idle connection (kept alive, or made ahead) the server closed before responding (RFC 9110 9.2.2). 0 counts it as failed, as h2load does | 0 |
 | `--tcp-quickack` | Enable TCP_QUICKACK on Linux for H1/H2 sockets (best-effort) | false |
 | `--method <METHOD>` | HTTP method | GET |
 | `-H, --header <H>` | Additional headers (repeatable) | — |

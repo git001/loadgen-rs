@@ -83,7 +83,7 @@ impl H2Connection {
             let (response_fut, mut send_stream) = self
                 .sender
                 .send_request(request, end_of_stream)
-                .map_err(classify_h2_stream_error)?;
+                .map_err(classify_h2_open_error)?;
 
             if let Some(body) = request_body {
                 send_stream
@@ -305,18 +305,46 @@ fn estimate_h2_request_size(config: &RequestConfig) -> u64 {
     size
 }
 
+/// The stream could not be opened (e.g. the connection got a GOAWAY or is
+/// closed): no frame of the request was sent, so the server did not process
+/// it. Again on a new connection.
+fn classify_h2_open_error(e: h2::Error) -> RequestError {
+    let mut err = classify_h2_error(e);
+    err.retry = Retry::NewConnection;
+    err
+}
+
 /// An error of a stream: one the server did not process may be sent again
 /// (RFC 9113 8.7); any other is classified by its text.
 fn classify_h2_stream_error(e: h2::Error) -> RequestError {
-    if e.is_go_away() && e.is_remote() {
-        // the h2 crate gives this to the streams above the last one the
-        // GOAWAY names
-        return RequestError::unprocessed(e.to_string(), Retry::NewConnection);
+    match retry_for_h2_error(e.is_go_away(), e.is_reset(), e.is_remote(), e.reason()) {
+        Retry::No => classify_h2_error(e),
+        retry => RequestError::unprocessed(e.to_string(), retry),
     }
-    if e.reason() == Some(h2::Reason::REFUSED_STREAM) {
-        return RequestError::unprocessed(e.to_string(), Retry::SameConnection);
+}
+
+/// Whether a stream error means the server did not process the request.
+///
+/// - A graceful GOAWAY (`NO_ERROR`) from the server: the h2 crate gives its
+///   error only to the streams above the last one the GOAWAY names; those
+///   below it complete. Again on a new connection.
+/// - A GOAWAY with an error code: the h2 crate then gives the same error to
+///   every open stream, processed ones included, so it cannot tell them
+///   apart: not sent again.
+/// - `RST_STREAM` with `REFUSED_STREAM` from the server: again, on a new
+///   connection, as the server often refuses streams of a connection it is
+///   closing (above the last one of its GOAWAY).
+fn retry_for_h2_error(
+    go_away: bool,
+    reset: bool,
+    remote: bool,
+    reason: Option<h2::Reason>,
+) -> Retry {
+    match (go_away, reset, remote, reason) {
+        (true, _, true, Some(h2::Reason::NO_ERROR)) => Retry::NewConnection,
+        (_, true, true, Some(h2::Reason::REFUSED_STREAM)) => Retry::NewConnection,
+        _ => Retry::No,
     }
-    classify_h2_error(e)
 }
 
 fn classify_h2_error<E: std::fmt::Display>(e: E) -> RequestError {
@@ -350,5 +378,51 @@ fn classify_io_error(e: std::io::Error) -> RequestError {
             RequestError::timeout(e.to_string())
         }
         _ => RequestError::http(e.to_string()),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use h2::Reason;
+
+    #[test]
+    fn only_unprocessed_stream_errors_are_retried() {
+        // graceful GOAWAY: streams above last_stream_id
+        assert_eq!(
+            retry_for_h2_error(true, false, true, Some(Reason::NO_ERROR)),
+            Retry::NewConnection
+        );
+        // GOAWAY with an error code reaches processed streams too
+        for reason in [
+            Reason::INTERNAL_ERROR,
+            Reason::PROTOCOL_ERROR,
+            Reason::CANCEL,
+        ] {
+            assert_eq!(
+                retry_for_h2_error(true, false, true, Some(reason)),
+                Retry::No
+            );
+        }
+        // our own GOAWAY
+        assert_eq!(
+            retry_for_h2_error(true, false, false, Some(Reason::NO_ERROR)),
+            Retry::No
+        );
+        // REFUSED_STREAM from the server
+        assert_eq!(
+            retry_for_h2_error(false, true, true, Some(Reason::REFUSED_STREAM)),
+            Retry::NewConnection
+        );
+        // other resets, local resets
+        assert_eq!(
+            retry_for_h2_error(false, true, true, Some(Reason::CANCEL)),
+            Retry::No
+        );
+        assert_eq!(
+            retry_for_h2_error(false, true, false, Some(Reason::REFUSED_STREAM)),
+            Retry::No
+        );
+        assert_eq!(retry_for_h2_error(false, false, false, None), Retry::No);
     }
 }

@@ -42,19 +42,17 @@ pub struct RequestError {
 }
 
 /// Whether a failed request was never processed by the server, so that it
-/// may be sent again, and where.
+/// may be sent again.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum Retry {
     /// The request may have been processed: it is not sent again.
     #[default]
     No,
-    /// The server refused the stream (`REFUSED_STREAM`): again on the same
-    /// connection.
-    SameConnection,
-    /// Again on a new connection: an HTTP/2 stream above the last one a
-    /// `GOAWAY` names, or an idempotent HTTP/1.1 request on a connection
-    /// that waited idle (kept alive, or made ahead) and failed before any
-    /// byte of the response.
+    /// Not processed: again on a new connection. HTTP/2: the stream could
+    /// not be opened, the server refused it (`REFUSED_STREAM`), or it was
+    /// above the last one a graceful `GOAWAY` names. HTTP/1.1: an idempotent
+    /// request on a connection that waited idle (kept alive, or made ahead)
+    /// and failed before any byte of the response.
     NewConnection,
 }
 

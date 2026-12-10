@@ -743,9 +743,8 @@ async fn run_lane_once(
             // the server did not process it: sent again, as a browser does
             Err(e) if e.retry != Retry::No && retries < config.retry_refused => {
                 retries += 1;
-                if e.retry == Retry::NewConnection {
-                    conn = None;
-                }
+                // the connection refused it or is going away (GOAWAY)
+                conn = None;
                 tokio::time::sleep(REFUSED_RETRY_DELAY).await;
             }
             Ok(..) | Err(..) => break result,
