@@ -201,7 +201,10 @@ pub fn run_benchmark(
     for handle in handles {
         match handle.join() {
             Ok(metrics) => all_metrics.push(metrics),
-            Err(_) => tracing::error!("Worker thread panicked"),
+            Err(payload) => tracing::error!(
+                "Worker thread panicked, its metrics are missing: {}",
+                panic_message(payload.as_ref())
+            ),
         }
     }
 
@@ -618,6 +621,18 @@ async fn run_h3_lane_once(
 }
 
 /// Takes one request from the shared budget; false when it is used up.
+/// The message of a panic payload (`panic!("…")` gives a `&str` or a
+/// `String`).
+pub fn panic_message(payload: &(dyn std::any::Any + Send)) -> String {
+    if let Some(s) = payload.downcast_ref::<&str>() {
+        (*s).to_string()
+    } else if let Some(s) = payload.downcast_ref::<String>() {
+        s.clone()
+    } else {
+        "non-string panic payload".to_string()
+    }
+}
+
 fn try_take_budget(budget: &AtomicU64) -> bool {
     budget
         .try_update(Ordering::Relaxed, Ordering::Relaxed, |v| v.checked_sub(1))
@@ -1108,5 +1123,16 @@ mod tests {
         );
         assert!(active);
         assert_eq!(pacer.as_ref().map(|p| p.tokens), Some(0.0));
+    }
+
+    #[test]
+    fn panic_message_of_str_and_string_payloads() {
+        let p = std::panic::catch_unwind(|| panic!("static text")).unwrap_err();
+        assert_eq!(panic_message(p.as_ref()), "static text");
+        let n = 7;
+        let p = std::panic::catch_unwind(|| panic!("formatted {n}")).unwrap_err();
+        assert_eq!(panic_message(p.as_ref()), "formatted 7");
+        let p = std::panic::catch_unwind(|| std::panic::panic_any(42u8)).unwrap_err();
+        assert_eq!(panic_message(p.as_ref()), "non-string panic payload");
     }
 }

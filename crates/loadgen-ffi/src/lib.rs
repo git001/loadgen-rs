@@ -10,6 +10,7 @@ use std::ptr;
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
+use loadgen_rs::runner::panic_message;
 use loadgen_rs::{BenchConfig, metrics::RunReport, run_from_config};
 use reqwest::cookie::Jar;
 use reqwest::header::{HeaderMap, HeaderName, HeaderValue, LOCATION};
@@ -185,16 +186,20 @@ fn last_error_slot() -> &'static Mutex<Option<String>> {
     LAST_ERROR.get_or_init(|| Mutex::new(None))
 }
 
+/// The error slot holds only an `Option<String>`: a panic while it was
+/// locked cannot leave it inconsistent, so a poisoned lock is used as is.
+fn lock_last_error() -> std::sync::MutexGuard<'static, Option<String>> {
+    last_error_slot()
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
 fn set_last_error(message: impl Into<String>) {
-    if let Ok(mut guard) = last_error_slot().lock() {
-        *guard = Some(message.into());
-    }
+    *lock_last_error() = Some(message.into());
 }
 
 fn clear_last_error() {
-    if let Ok(mut guard) = last_error_slot().lock() {
-        *guard = None;
-    }
+    *lock_last_error() = None;
 }
 
 fn make_c_string_ptr(value: String) -> *mut c_char {
@@ -610,8 +615,11 @@ pub extern "C" fn loadgen_create(config_json: *const c_char) -> *mut c_void {
             set_last_error(e);
             ptr::null_mut()
         }
-        Err(_) => {
-            set_last_error("panic in loadgen_create");
+        Err(payload) => {
+            set_last_error(format!(
+                "panic in loadgen_create: {}",
+                panic_message(payload.as_ref())
+            ));
             ptr::null_mut()
         }
     }
@@ -639,8 +647,11 @@ pub extern "C" fn loadgen_run(handle: *mut c_void) -> *mut c_char {
             set_last_error(e);
             ptr::null_mut()
         }
-        Err(_) => {
-            set_last_error("panic in loadgen_run");
+        Err(payload) => {
+            set_last_error(format!(
+                "panic in loadgen_run: {}",
+                panic_message(payload.as_ref())
+            ));
             ptr::null_mut()
         }
     }
@@ -668,8 +679,11 @@ pub extern "C" fn loadgen_metrics_snapshot(handle: *mut c_void) -> *mut c_char {
             set_last_error(e);
             ptr::null_mut()
         }
-        Err(_) => {
-            set_last_error("panic in loadgen_metrics_snapshot");
+        Err(payload) => {
+            set_last_error(format!(
+                "panic in loadgen_metrics_snapshot: {}",
+                panic_message(payload.as_ref())
+            ));
             ptr::null_mut()
         }
     }
@@ -677,10 +691,7 @@ pub extern "C" fn loadgen_metrics_snapshot(handle: *mut c_void) -> *mut c_char {
 
 #[unsafe(no_mangle)]
 pub extern "C" fn loadgen_last_error() -> *mut c_char {
-    let message = match last_error_slot().lock() {
-        Ok(guard) => guard.clone(),
-        Err(_) => Some("failed to lock error state".to_string()),
-    };
+    let message = lock_last_error().clone();
     match message {
         Some(m) => make_c_string_ptr(m),
         None => ptr::null_mut(),
@@ -721,8 +732,11 @@ pub extern "C" fn loadgen_step_session_create(session_config_json: *const c_char
             set_last_error(e);
             ptr::null_mut()
         }
-        Err(_) => {
-            set_last_error("panic in loadgen_step_session_create");
+        Err(payload) => {
+            set_last_error(format!(
+                "panic in loadgen_step_session_create: {}",
+                panic_message(payload.as_ref())
+            ));
             ptr::null_mut()
         }
     }
@@ -777,8 +791,11 @@ pub extern "C" fn loadgen_step_execute(
             set_last_error(e);
             ptr::null_mut()
         }
-        Err(_) => {
-            set_last_error("panic in loadgen_step_execute");
+        Err(payload) => {
+            set_last_error(format!(
+                "panic in loadgen_step_execute: {}",
+                panic_message(payload.as_ref())
+            ));
             ptr::null_mut()
         }
     }
@@ -805,8 +822,11 @@ pub extern "C" fn loadgen_step_snapshot(session_handle: *mut c_void) -> *mut c_c
             set_last_error(e);
             ptr::null_mut()
         }
-        Err(_) => {
-            set_last_error("panic in loadgen_step_snapshot");
+        Err(payload) => {
+            set_last_error(format!(
+                "panic in loadgen_step_snapshot: {}",
+                panic_message(payload.as_ref())
+            ));
             ptr::null_mut()
         }
     }
@@ -826,8 +846,11 @@ pub extern "C" fn loadgen_step_session_reset(session_handle: *mut c_void) {
             Err(e) => set_last_error(e),
         }
     });
-    if outcome.is_err() {
-        set_last_error("panic in loadgen_step_session_reset");
+    if let Err(payload) = outcome {
+        set_last_error(format!(
+            "panic in loadgen_step_session_reset: {}",
+            panic_message(payload.as_ref())
+        ));
     }
 }
 
@@ -867,8 +890,11 @@ pub extern "C" fn loadgen_merge_reports(reports_json: *const c_char) -> *mut c_c
             set_last_error(e);
             ptr::null_mut()
         }
-        Err(_) => {
-            set_last_error("panic in loadgen_merge_reports");
+        Err(payload) => {
+            set_last_error(format!(
+                "panic in loadgen_merge_reports: {}",
+                panic_message(payload.as_ref())
+            ));
             ptr::null_mut()
         }
     }
