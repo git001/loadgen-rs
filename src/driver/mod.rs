@@ -149,8 +149,42 @@ pub const BODY_LONG_EXTRA: &[u8] = b"BAD-BODY-EXCESS!";
 pub const BODY_LONG_H1_EXCESS: &[u8] = b"BAD-BODY-EXCESS\r\n\r\n";
 
 /// `--bad-drop-mode reset`: closing the socket then sends RST, not FIN.
-pub fn set_linger_zero<S: std::os::fd::AsFd>(socket: &S) {
-    if let Err(e) = socket2::SockRef::from(socket).set_linger(Some(Duration::ZERO)) {
+pub fn set_linger_zero(tcp: &TcpStream) {
+    linger_zero(socket2::SockRef::from(tcp));
+}
+
+/// A socket as a plain number (fd on Unix, SOCKET on Windows), kept by
+/// the HTTP/2 drop handle, whose connection task owns the stream.
+#[cfg(unix)]
+pub type RawSocket = std::os::fd::RawFd;
+#[cfg(windows)]
+pub type RawSocket = std::os::windows::io::RawSocket;
+
+pub fn raw_socket(tcp: &TcpStream) -> RawSocket {
+    #[cfg(unix)]
+    {
+        std::os::fd::AsRawFd::as_raw_fd(tcp)
+    }
+    #[cfg(windows)]
+    {
+        std::os::windows::io::AsRawSocket::as_raw_socket(tcp)
+    }
+}
+
+/// `set_linger_zero` for a socket known by its number.
+///
+/// # Safety
+/// `raw` must be an open socket for the duration of the call.
+pub unsafe fn set_linger_zero_raw(raw: RawSocket) {
+    #[cfg(unix)]
+    let socket = unsafe { std::os::fd::BorrowedFd::borrow_raw(raw) };
+    #[cfg(windows)]
+    let socket = unsafe { std::os::windows::io::BorrowedSocket::borrow_raw(raw) };
+    linger_zero(socket2::SockRef::from(&socket));
+}
+
+fn linger_zero(socket: socket2::SockRef<'_>) {
+    if let Err(e) = socket.set_linger(Some(Duration::ZERO)) {
         tracing::debug!("Failed to set SO_LINGER 0: {e}");
     }
 }

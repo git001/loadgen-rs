@@ -14,9 +14,9 @@ use crate::bad::{
 };
 
 use super::{
-    BODY_LONG_EXTRA, ConnectOptions, Exchange, IpVersion, RequestConfig, RequestError,
+    BODY_LONG_EXTRA, ConnectOptions, Exchange, IpVersion, RawSocket, RequestConfig, RequestError,
     RequestResult, Retry, SLOW_READ_STREAM_WINDOW, TlsInfo, fault_not_built,
-    maybe_enable_tcp_quickack, set_linger_zero, tls_info_from_rustls_conn,
+    maybe_enable_tcp_quickack, raw_socket, set_linger_zero_raw, tls_info_from_rustls_conn,
 };
 
 trait IoStream: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send {}
@@ -45,7 +45,7 @@ pub struct H2Connection {
 struct H2DropHandle {
     task: tokio::task::AbortHandle,
     /// The socket, for `SO_LINGER` 0 before a reset.
-    raw_fd: std::os::fd::RawFd,
+    raw_socket: RawSocket,
     dropped: AtomicBool,
 }
 
@@ -54,9 +54,8 @@ impl H2DropHandle {
     /// closes it (FIN), or resets it (RST) with `SO_LINGER` 0 set before.
     fn drop_connection(&self, mode: DropMode) {
         if mode == DropMode::Reset && !self.task.is_finished() {
-            // the task owns the socket and still runs: the fd is valid
-            let fd = unsafe { std::os::fd::BorrowedFd::borrow_raw(self.raw_fd) };
-            set_linger_zero(&fd);
+            // the task owns the socket and still runs: it is open
+            unsafe { set_linger_zero_raw(self.raw_socket) };
         }
         self.dropped.store(true, Ordering::Relaxed);
         self.task.abort();
@@ -532,7 +531,7 @@ impl H2Factory {
         }
         maybe_enable_tcp_quickack(&tcp, self.tcp_quickack);
 
-        let raw_fd = std::os::fd::AsRawFd::as_raw_fd(&tcp);
+        let raw_socket = raw_socket(&tcp);
         let (io, tls_info): (BoxIo, TlsInfo) = if self.use_tls {
             let connector = TlsConnector::from(self.tls_config.clone());
             let server_name = ServerName::try_from(self.server_name.clone())
@@ -574,7 +573,7 @@ impl H2Factory {
         });
         let drop_handle = Arc::new(H2DropHandle {
             task: task.abort_handle(),
-            raw_fd,
+            raw_socket,
             dropped: AtomicBool::new(false),
         });
 
