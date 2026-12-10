@@ -8,7 +8,7 @@ use rustls::pki_types::ServerName;
 use tokio::net::{TcpSocket, TcpStream};
 use tokio_rustls::TlsConnector;
 
-use crate::bad::{BadAction, BadKind, BadOutcome, BodyMode, SlowReadMode};
+use crate::bad::{BadAction, BadKind, BadOutcome, BodyMode, SlowReadMode, SlowSendMode};
 
 use super::{
     BODY_LONG_EXTRA, ConnectOptions, Exchange, IpVersion, RequestConfig, RequestError,
@@ -264,6 +264,75 @@ impl H2Connection {
                     Ok(BadOutcome::EndedByServer)
                 }
             }
+        };
+
+        tokio::time::timeout(config.request_timeout, fut)
+            .await
+            .map_err(|_| RequestError::timeout("Request timed out"))?
+    }
+}
+
+impl H2Connection {
+    /// `--bad-slow-send` (body only: h2 sends HEADERS at once): the body
+    /// goes out in DATA frames of `--bad-slow-send-piece` bytes with a gap
+    /// between them; `stall` sends only the first half, without END_STREAM.
+    /// Then the response head decides (see `BadOutcome::Answered`); a
+    /// server that resets the stream ends it. The connection carries on.
+    pub async fn send_slow_send(
+        &mut self,
+        config: &RequestConfig,
+        action: BadAction,
+    ) -> Result<BadOutcome, RequestError> {
+        self.prepare_request_template(config);
+        let slow = action.slow_send();
+        let body = self.request_body.clone().unwrap_or_default();
+        let request = self
+            .request_template
+            .clone()
+            .expect("h2 request template should be prepared");
+
+        let fut = async {
+            let (response_fut, mut send_stream) = self
+                .sender
+                .send_request(request, false)
+                .map_err(classify_h2_open_error)?;
+            let to_send = slow.bytes_to_send(body.len());
+            let drip = slow.mode == SlowSendMode::Drip;
+            let mut offset = 0;
+            loop {
+                let end = (offset + slow.piece.max(1)).min(to_send);
+                let last = end == to_send;
+                if let Err(e) = send_stream.send_data(body.slice(offset..end), last && drip) {
+                    tracing::debug!("slow send ended by the server: {e}");
+                    return Ok(BadOutcome::EndedByServer);
+                }
+                offset = end;
+                if last {
+                    break;
+                }
+                tokio::time::sleep(slow.gap).await;
+            }
+            let response = match response_fut.await {
+                Ok(response) => response,
+                Err(e) => {
+                    tracing::debug!("slow send ended by the server: {e}");
+                    return Ok(BadOutcome::EndedByServer);
+                }
+            };
+            let status = response.status().as_u16();
+            // read the body, so the stream ends normally (no reset)
+            let mut recv = response.into_body();
+            while let Some(chunk) = recv.data().await {
+                match chunk {
+                    Ok(chunk) => {
+                        if recv.flow_control().release_capacity(chunk.len()).is_err() {
+                            break;
+                        }
+                    }
+                    Err(..) => break,
+                }
+            }
+            Ok(BadOutcome::Answered(status))
         };
 
         tokio::time::timeout(config.request_timeout, fut)

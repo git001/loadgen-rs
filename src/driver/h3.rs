@@ -4,7 +4,7 @@ use std::time::{Duration, Instant};
 
 use bytes::Buf;
 
-use crate::bad::{BadAction, BadKind, BadOutcome, BodyMode, SlowReadMode};
+use crate::bad::{BadAction, BadKind, BadOutcome, BodyMode, SlowReadMode, SlowSendMode};
 use crate::metrics::ErrorClass;
 use crate::tls;
 
@@ -314,10 +314,19 @@ impl H3QuinnConnection {
             request_body = Some(data);
             finish = finished;
         }
-        // with a wrong body, the server ending the stream is the expected
-        // way: counted as such, not as an error
+        // --bad-slow-send: the body goes out in pieces (`stall`: half of
+        // it, and the stream is not finished)
+        let slow_send = (fault.kind == BadKind::SlowSend).then(|| fault.slow_send());
+        let mut slow_body = None;
+        if let Some(slow) = slow_send {
+            slow_body = request_body.take();
+            finish = slow.mode == SlowSendMode::Drip;
+        }
+        // with a wrong or slow body, the server ending the stream is an
+        // expected way: counted as such, not as an error
+        let sent_wrongly = body_mode.is_some() || slow_send.is_some();
         let ended = |e: &dyn std::fmt::Display, what: &str| {
-            if body_mode.is_some() {
+            if sent_wrongly {
                 tracing::debug!("wrong body ended by the server: {e}");
                 Ok(BadOutcome::EndedByServer)
             } else {
@@ -336,6 +345,21 @@ impl H3QuinnConnection {
             {
                 return ended(&e, "body send");
             }
+            if let Some(slow) = slow_send {
+                let body = slow_body.unwrap_or_default();
+                let to_send = slow.bytes_to_send(body.len());
+                let mut offset = 0;
+                while offset < to_send {
+                    if offset > 0 {
+                        tokio::time::sleep(slow.gap).await;
+                    }
+                    let end = (offset + slow.piece.max(1)).min(to_send);
+                    if let Err(e) = stream.send_data(body.slice(offset..end)).await {
+                        return ended(&e, "body send");
+                    }
+                    offset = end;
+                }
+            }
             if body_mode == Some(BodyMode::Abort) {
                 stream.stop_stream(h3::error::Code::H3_REQUEST_CANCELLED);
                 return Ok(BadOutcome::Done);
@@ -348,6 +372,11 @@ impl H3QuinnConnection {
                 Err(e) => return ended(&e, "recv response"),
             };
             if body_mode.is_some() {
+                return Ok(BadOutcome::Answered(response.status().as_u16()));
+            }
+            if slow_send.is_some() {
+                // read the body, so the stream ends normally
+                while let Ok(Some(..)) = stream.recv_data().await {}
                 return Ok(BadOutcome::Answered(response.status().as_u16()));
             }
             fault_after_head(stream, content_length(&response), fault).await

@@ -15,7 +15,9 @@ use super::{
     RequestResult, Retry, SLOW_READ_TCP_RCVBUF, TlsInfo, fault_not_built,
     maybe_enable_tcp_quickack, tls_info_from_rustls_conn,
 };
-use crate::bad::{BadAction, BadKind, BadOutcome, BodyMode, SlowReadMode};
+use crate::bad::{
+    BadAction, BadKind, BadOutcome, BodyMode, SlowReadMode, SlowSend, SlowSendMode, SlowSendPart,
+};
 use crate::metrics::ErrorClass;
 
 #[derive(Debug)]
@@ -147,7 +149,7 @@ impl H1RawConnection {
             }
             stream.flush().await.map_err(classify_io_error)?;
 
-            let head = self.read_response_head(start).await?;
+            let head = self.read_response_head::<false>(start).await?;
             if let Some(fault) = fault {
                 // a boxed dyn future: neither its states nor its code (a
                 // virtual poll) go into this future, which stays small enough
@@ -326,15 +328,13 @@ impl H1RawConnection {
                 .stream
                 .as_mut()
                 .ok_or_else(|| RequestError::connect("raw h1 stream not connected"))?;
-            stream
-                .write_all(&request)
+            write_now(stream, &request)
                 .await
                 .map_err(classify_io_error)?;
-            stream.flush().await.map_err(classify_io_error)?;
             if mode == BodyMode::Abort {
                 return Ok(BadOutcome::Done);
             }
-            let head = match self.read_response_head(start).await {
+            let head = match self.read_response_head::<true>(start).await {
                 Ok(head) => head,
                 // closed or reset without an answer
                 Err(e) if matches!(e.class, ErrorClass::Connect) => {
@@ -359,7 +359,7 @@ impl H1RawConnection {
             if body_ended || head.close {
                 return Ok(BadOutcome::EndedByServer);
             }
-            match self.read_response_head(start).await {
+            match self.read_response_head::<true>(start).await {
                 Ok(next) => Ok(BadOutcome::Answered(next.status)),
                 Err(e) if matches!(e.class, ErrorClass::Connect) => Ok(BadOutcome::EndedByServer),
                 Err(e) => Err(e),
@@ -370,6 +370,59 @@ impl H1RawConnection {
             .await
             .map_err(|_| RequestError::timeout("Request timed out"));
         // the connection's state is unclear after a wrong body
+        self.close();
+        result?
+    }
+
+    /// `--bad-slow-send` (slowloris; its own function, called through a
+    /// boxed dyn future, see `Connection::send_request`): the head or the
+    /// body goes out in pieces with a gap between them; `stall` sends only
+    /// the first half of the part, then nothing more. Then the response
+    /// head decides (see `BadOutcome::Answered`); a server that ends it
+    /// while it is sent (close, reset) ends it. The connection is closed
+    /// after it.
+    pub async fn send_slow_send(
+        &mut self,
+        config: &RequestConfig,
+        action: BadAction,
+    ) -> Result<BadOutcome, RequestError> {
+        self.prepare_request_template(config);
+        let start = Instant::now();
+        let slow = action.slow_send();
+        let head = self
+            .request_head
+            .clone()
+            .expect("raw h1 request head should be prepared");
+        let body = config.body.clone().unwrap_or_default();
+
+        let fut = async {
+            let stream = self
+                .stream
+                .as_mut()
+                .ok_or_else(|| RequestError::connect("raw h1 stream not connected"))?;
+            let sent_all = match slow.part {
+                SlowSendPart::Head => {
+                    drip(stream, &head, slow).await && write_now(stream, &body).await.is_ok()
+                }
+                SlowSendPart::Body => {
+                    write_now(stream, &head).await.is_ok() && drip(stream, &body, slow).await
+                }
+            };
+            if !sent_all && slow.mode == SlowSendMode::Drip {
+                // the server stopped taking it
+                return Ok(BadOutcome::EndedByServer);
+            }
+            match self.read_response_head::<true>(start).await {
+                Ok(head) => Ok(BadOutcome::Answered(head.status)),
+                Err(e) if matches!(e.class, ErrorClass::Connect) => Ok(BadOutcome::EndedByServer),
+                Err(e) => Err(e),
+            }
+        };
+
+        let result = tokio::time::timeout(config.request_timeout, fut)
+            .await
+            .map_err(|_| RequestError::timeout("Request timed out"));
+        // the response body is not read: the connection is not reused
         self.close();
         result?
     }
@@ -480,7 +533,14 @@ impl H1RawConnection {
         }
     }
 
-    async fn read_response_head(&mut self, start: Instant) -> Result<ResponseHead, RequestError> {
+    /// `FAULT`: a copy of its own for the fault paths (`send_body_fault`,
+    /// `send_slow_send`), so that the one of `send_request` has a single
+    /// caller and stays inlined there (shared by three, it was not: -5 %
+    /// rps on HTTP/1.1).
+    async fn read_response_head<const FAULT: bool>(
+        &mut self,
+        start: Instant,
+    ) -> Result<ResponseHead, RequestError> {
         let mut ttfb_us = None;
         let head_end = loop {
             if let Some(pos) = find_headers_end(self.buffered()) {
@@ -716,6 +776,39 @@ impl H1RawConnection {
             self.read_pos = 0;
         }
     }
+}
+
+/// Sends `data` at once; an error means the server ended the connection.
+/// Not via `IoStream::write_all`/`flush`: those of the normal path keep a
+/// single caller (and stay inlined there).
+async fn write_now(stream: &mut IoStream, data: &[u8]) -> std::io::Result<()> {
+    match stream {
+        IoStream::Plain(s) => {
+            s.write_all(data).await?;
+            s.flush().await
+        }
+        IoStream::Tls(s) => {
+            s.write_all(data).await?;
+            s.flush().await
+        }
+    }
+}
+
+/// `--bad-slow-send`: sends `data` (all, or the first half for `stall`) in
+/// pieces with a gap between them. Whether all of `data` went out (false
+/// for `stall`, or when the server ended the connection meanwhile).
+async fn drip(stream: &mut IoStream, data: &[u8], slow: SlowSend) -> bool {
+    let to_send = slow.bytes_to_send(data.len());
+    for (i, piece) in data[..to_send].chunks(slow.piece.max(1)).enumerate() {
+        if i > 0 {
+            tokio::time::sleep(slow.gap).await;
+        }
+        if let Err(e) = write_now(stream, piece).await {
+            tracing::debug!("slow send ended by the server: {e}");
+            return false;
+        }
+    }
+    to_send == data.len()
 }
 
 /// Whether a response has no body (RFC 9112 6.3).

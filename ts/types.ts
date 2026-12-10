@@ -30,6 +30,11 @@ export interface BenchConfig {
   bad_slow_read?: number;
   bad_slow_read_for_s?: number;
   bad_slow_read_mode?: "pause" | "stall";
+  bad_slow_send?: number;
+  bad_slow_send_piece?: number;
+  bad_slow_send_gap_s?: number;
+  bad_slow_send_mode?: "drip" | "stall";
+  bad_slow_send_part?: "head" | "body";
   bad_body?: number;
   bad_body_mode?: "short" | "long" | "abort" | "early-end";
   rps?: number;

@@ -29,6 +29,7 @@ const SLOW_READ_FOR_DEFAULT: Duration = Duration::from_secs(2);
 const SLOW_READ_FOR_MAX_S: f64 = 3600.0;
 const SLOW_SEND_PIECE_MAX: u32 = 16 * 1024;
 const SLOW_SEND_GAP_MIN_S: f64 = 0.001;
+const SLOW_SEND_GAP_DEFAULT: Duration = Duration::from_millis(500);
 const SLOW_SEND_GAP_MAX_S: f64 = 60.0;
 /// `--bad-share` in parts per million, for an exact share of the clients.
 const SHARE_SCALE: u64 = 1_000_000;
@@ -240,15 +241,15 @@ impl BadKind {
     /// Faults built for HTTP/3 too.
     fn on_h3(self) -> bool {
         match self {
-            BadKind::Cancel | BadKind::SlowRead | BadKind::Body(..) => true,
-            BadKind::SlowSend | BadKind::Drop(..) => false,
+            BadKind::Cancel | BadKind::SlowRead | BadKind::SlowSend | BadKind::Body(..) => true,
+            BadKind::Drop(..) => false,
         }
     }
 
     fn implemented(self) -> bool {
         match self {
-            BadKind::Cancel | BadKind::SlowRead | BadKind::Body(..) => true,
-            BadKind::SlowSend | BadKind::Drop(..) => false,
+            BadKind::Cancel | BadKind::SlowRead | BadKind::SlowSend | BadKind::Body(..) => true,
+            BadKind::Drop(..) => false,
         }
     }
 }
@@ -269,6 +270,40 @@ struct FaultParams {
     cancel_after: Option<u64>,
     slow_read_for: Duration,
     slow_read_mode: SlowReadMode,
+    slow_send: SlowSend,
+}
+
+/// `--bad-slow-send`: how the request goes out.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SlowSend {
+    /// Bytes per piece.
+    pub piece: usize,
+    /// Pause between pieces.
+    pub gap: Duration,
+    pub mode: SlowSendMode,
+    pub part: SlowSendPart,
+}
+
+impl Default for SlowSend {
+    fn default() -> Self {
+        Self {
+            piece: 1,
+            gap: SLOW_SEND_GAP_DEFAULT,
+            mode: SlowSendMode::Drip,
+            part: SlowSendPart::Head,
+        }
+    }
+}
+
+impl SlowSend {
+    /// How many bytes of a part of `len` bytes go out: all (`drip`), or
+    /// the first half (`stall`, which then sends nothing more).
+    pub fn bytes_to_send(&self, len: usize) -> usize {
+        match self.mode {
+            SlowSendMode::Drip => len,
+            SlowSendMode::Stall => len / 2,
+        }
+    }
 }
 
 /// What a disturbed request does: its fault and what it needs.
@@ -284,6 +319,11 @@ impl BadAction {
     /// `slow-read`: how long reading stops, and whether it goes on after.
     pub fn slow_read(&self) -> (Duration, SlowReadMode) {
         (self.params.slow_read_for, self.params.slow_read_mode)
+    }
+
+    /// `slow-send`: pieces, gap, mode and part.
+    pub fn slow_send(&self) -> SlowSend {
+        self.params.slow_send
     }
 
     /// `cancel`: body bytes to read before cancelling. `--bad-cancel-after`,
@@ -468,6 +508,14 @@ impl BadArgs {
                 "--bad-slow-send on HTTP/2 and HTTP/3 can send only the body slowly: add --bad-slow-send-part body"
             );
         }
+        if self.bad_slow_send.is_some()
+            && self.bad_slow_send_part == Some(SlowSendPart::Body)
+            && (!has_body || matches!(*method, http::Method::GET | http::Method::HEAD))
+        {
+            bail!(
+                "--bad-slow-send-part body needs a request body (--data/--data-file) and e.g. --method POST"
+            );
+        }
         let body_mode = self.bad_body_mode.unwrap_or_default();
         if self.bad_body.is_some() {
             if !has_body || matches!(*method, http::Method::GET | http::Method::HEAD) {
@@ -510,6 +558,14 @@ impl BadArgs {
                 cancel_after: self.bad_cancel_after,
                 slow_read_for,
                 slow_read_mode,
+                slow_send: SlowSend {
+                    piece: self.bad_slow_send_piece.unwrap_or(1) as usize,
+                    gap: self
+                        .bad_slow_send_gap
+                        .map_or(SLOW_SEND_GAP_DEFAULT, Duration::from_secs_f64),
+                    mode: self.bad_slow_send_mode.unwrap_or_default(),
+                    part: self.bad_slow_send_part.unwrap_or_default(),
+                },
             },
         }))
     }
@@ -791,6 +847,10 @@ impl BadSummary {
                 if status >= 400 {
                     counts.ended_by_server += 1;
                     None
+                } else if kind == BadKind::SlowSend {
+                    // the server waited for the whole slow request: allowed
+                    counts.completed += 1;
+                    None
                 } else {
                     Some(format!("status_{status}"))
                 }
@@ -855,6 +915,7 @@ mod tests {
                 cancel_after: None,
                 slow_read_for: SLOW_READ_FOR_DEFAULT,
                 slow_read_mode: SlowReadMode::Pause,
+                slow_send: SlowSend::default(),
             },
         }
     }
@@ -987,6 +1048,51 @@ mod tests {
     }
 
     #[test]
+    fn slow_send_options() {
+        let cfg = check(
+            &[
+                "--bad-slow-send",
+                "0.5",
+                "--bad-slow-send-piece",
+                "8",
+                "--bad-slow-send-gap",
+                "20ms",
+                "--bad-slow-send-mode",
+                "stall",
+            ],
+            Protocol::H1,
+        )
+        .expect("valid")
+        .expect("configured");
+        let s = cfg.params.slow_send;
+        assert_eq!(
+            (s.piece, s.gap, s.mode, s.part),
+            (
+                8,
+                Duration::from_millis(20),
+                SlowSendMode::Stall,
+                SlowSendPart::Head
+            )
+        );
+        assert_eq!(s.bytes_to_send(100), 50);
+        assert_eq!(SlowSend::default().bytes_to_send(100), 100);
+        assert!(
+            error(
+                &["--bad-slow-send", "0.1", "--bad-slow-send-part", "body"],
+                Protocol::H1
+            )
+            .contains("needs a request body")
+        );
+        let body = args(&["--bad-slow-send", "0.1", "--bad-slow-send-part", "body"]).validate(
+            Protocol::H3,
+            &http::Method::POST,
+            true,
+            Duration::from_secs(30),
+        );
+        assert!(body.is_ok(), "{body:?}");
+    }
+
+    #[test]
     fn cancel_point() {
         let action = |after, random| BadAction {
             kind: BadKind::Cancel,
@@ -995,6 +1101,7 @@ mod tests {
                 cancel_after: after,
                 slow_read_for: SLOW_READ_FOR_DEFAULT,
                 slow_read_mode: SlowReadMode::Pause,
+                slow_send: SlowSend::default(),
             },
         };
         assert_eq!(action(Some(5), 99).cancel_after(Some(3)), 5);
@@ -1163,6 +1270,17 @@ mod tests {
         assert_eq!(counts.status.get(&408), Some(&1));
         assert_eq!(counts.status.get(&200), Some(&1));
         assert_eq!(c.unexpected_reasons.get("body.short.status_200"), Some(&1));
+
+        // slow-send: a server that waits for the whole request may answer
+        let mut d = config(1, 1.0, vec![(BadKind::SlowSend, 1.0)]).new_summary();
+        d.record(BadKind::SlowSend, Ok(BadOutcome::Answered(200)));
+        d.record(BadKind::SlowSend, Ok(BadOutcome::Answered(408)));
+        let counts = d.bad.slow_send.as_ref().expect("slow_send counters");
+        assert_eq!(
+            (counts.completed, counts.ended_by_server, counts.unexpected),
+            (1, 1, 0)
+        );
+        assert!(d.unexpected_reasons.is_empty());
 
         let json = serde_json::to_value(&a).expect("serializable");
         assert_eq!(json["bad"]["cancel"]["sent"], 2);

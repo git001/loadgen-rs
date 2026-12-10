@@ -608,3 +608,79 @@ fn body_short_ends() {
     );
     assert_eq!(r.err_total, 0, "{r:?}");
 }
+
+/// `--bad-slow-send` drip: the server waits for the whole slow request and
+/// answers it (completed), HTTP/1.1 head and body, HTTP/2 and HTTP/3 body.
+#[test]
+fn slow_send_drip_completes() {
+    let Some(ht) = Haterm::start(None, None) else {
+        return;
+    };
+    for (protocol, url, part) in [
+        ("h1", ht.clear_url("s=64"), "head"),
+        ("h1", ht.clear_url("s=64"), "body"),
+        ("h2", ht.tls_url("s=64"), "body"),
+        ("h3", ht.tls_url("s=64"), "body"),
+    ] {
+        let r = run(
+            json!({"url": url, "protocol": protocol, "insecure": true,
+                   "method": "POST", "body": WRONG_BODY}),
+            json!({"requests": 20, "clients": 2, "seed": 9, "bad_slow_send": 0.5,
+                   "bad_slow_send_piece": 8, "bad_slow_send_gap_s": 0.01,
+                   "bad_slow_send_part": part}),
+        );
+        let bad = assert_bad_run_consistent(&r);
+        let slow = bad.bad.slow_send.as_ref().expect("slow_send counters");
+        assert!(slow.sent > 0, "{protocol} {part}: {r:?}");
+        assert_eq!(slow.completed, slow.sent, "{protocol} {part}: {r:?}");
+        assert_eq!(r.err_total, 0, "{protocol} {part}: {r:?}");
+    }
+}
+
+/// `--bad-slow-send-mode stall` of the head (slowloris): HATerm with a
+/// request deadline answers 408, counted as ended by the server.
+#[test]
+fn slow_send_head_stall_gets_408() {
+    let Some(ht) = Haterm::start(None, Some("timeout http-request 500ms")) else {
+        return;
+    };
+    let r = run(
+        json!({"url": ht.clear_url("s=64"), "protocol": "h1"}),
+        json!({"requests": 20, "clients": 2, "seed": 10, "bad_slow_send": 0.5,
+               "bad_slow_send_piece": 8, "bad_slow_send_gap_s": 0.01,
+               "bad_slow_send_mode": "stall", "request_timeout_s": 5.0}),
+    );
+    let bad = assert_bad_run_consistent(&r);
+    let slow = bad.bad.slow_send.as_ref().expect("slow_send counters");
+    assert!(slow.sent > 0, "{r:?}");
+    assert_eq!(slow.ended_by_server, slow.sent, "{r:?}");
+    assert_eq!(slow.status.get(&408), Some(&slow.sent), "{r:?}");
+    assert_eq!(r.err_total, 0, "{r:?}");
+}
+
+/// `--bad-slow-send-mode stall` of the body: HATerm has no deadline for
+/// it, so it ends with the request timeout; checked is that it is sent,
+/// counted once, and the run ends with no errors elsewhere.
+#[test]
+fn slow_send_body_stall_ends() {
+    let Some(ht) = Haterm::start(None, None) else {
+        return;
+    };
+    let r = run(
+        json!({"url": ht.tls_url("s=64"), "protocol": "h2", "insecure": true,
+               "method": "POST", "body": WRONG_BODY}),
+        json!({"requests": 0, "duration_s": 2.0, "clients": 2, "max_streams": 4,
+               "request_timeout_s": 0.5, "seed": 11, "bad_slow_send": 0.2,
+               "bad_slow_send_piece": 8, "bad_slow_send_gap_s": 0.01,
+               "bad_slow_send_mode": "stall", "bad_slow_send_part": "body"}),
+    );
+    let bad = r.bad_run.as_ref().expect("bad counters reported");
+    let slow = bad.bad.slow_send.as_ref().expect("slow_send counters");
+    assert!(slow.sent > 0, "{r:?}");
+    assert_eq!(
+        slow.sent,
+        slow.completed + slow.ended_by_server + slow.unexpected,
+        "{r:?}"
+    );
+    assert_eq!(r.err_total, 0, "{r:?}");
+}

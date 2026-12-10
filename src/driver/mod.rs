@@ -296,17 +296,23 @@ impl Connection {
         config: &RequestConfig,
         fault: Option<BadAction>,
     ) -> Result<Exchange, RequestError> {
-        // a wrong request body is sent its own way (boxed dyn future), so
-        // that the normal request futures keep their size
+        // a request sent wrongly (body) or slowly goes its own way (boxed
+        // dyn future), so that the normal request futures keep their size
         if let Some(fault) = fault
-            && let BadKind::Body(mode) = fault.kind
+            && matches!(fault.kind, BadKind::Body(..) | BadKind::SlowSend)
         {
-            let body_future: Pin<Box<dyn Future<Output = _> + '_>> = match self {
-                Connection::H1Raw(c) => Box::pin(c.send_body_fault(config, mode)),
-                Connection::H2(c) => Box::pin(c.send_body_fault(config, mode)),
-                Connection::H3(c) => Box::pin(c.send_fault(config, fault)),
+            let send_future: Pin<Box<dyn Future<Output = _> + '_>> = match (self, fault.kind) {
+                (Connection::H1Raw(c), BadKind::Body(mode)) => {
+                    Box::pin(c.send_body_fault(config, mode))
+                }
+                (Connection::H1Raw(c), _) => Box::pin(c.send_slow_send(config, fault)),
+                (Connection::H2(c), BadKind::Body(mode)) => {
+                    Box::pin(c.send_body_fault(config, mode))
+                }
+                (Connection::H2(c), _) => Box::pin(c.send_slow_send(config, fault)),
+                (Connection::H3(c), _) => Box::pin(c.send_fault(config, fault)),
             };
-            return body_future.await.map(Exchange::Fault);
+            return send_future.await.map(Exchange::Fault);
         }
         match self {
             Connection::H1Raw(c) => c.send_request(config, fault).await,

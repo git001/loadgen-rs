@@ -219,6 +219,11 @@ loadgen-rs -n 100 -c 4 -k --alpn-list=h2 https://self-signed.example.com/
 | `--bad-slow-read <RATE>` | Badly behaving clients: stop reading this share of responses after the head (see below) | — |
 | `--bad-slow-read-for <dur>` | How long a slow read stops (`pause` mode) | 2s |
 | `--bad-slow-read-mode <pause\|stall>` | `pause`: read on after the pause; `stall`: never read again | pause |
+| `--bad-slow-send <RATE>` | Badly behaving clients: send this share of requests slowly (slowloris; see below) | — |
+| `--bad-slow-send-piece <BYTES>` | Bytes per piece | 1 |
+| `--bad-slow-send-gap <dur>` | Pause between pieces | 500ms |
+| `--bad-slow-send-mode <drip\|stall>` | `drip`: all pieces; `stall`: the first half, then nothing | drip |
+| `--bad-slow-send-part <head\|body>` | Which part goes slowly (HTTP/2, HTTP/3: body only) | head |
 | `--bad-body <RATE>` | Badly behaving clients: send this share of requests with a wrong body (needs `--data`/`--data-file` and e.g. `--method POST`; see below) | — |
 | `--bad-body-mode <short\|long\|abort\|early-end>` | How the body is wrong | short |
 | `--bad-share <FRAC>` | Share of the clients (connections) that behave badly | 1.0 |
@@ -275,7 +280,14 @@ Faults:
   A status of 400 and above, a reset or a close counts as `ended_by_server` (the status in
   `status`); a status below 400 is `unexpected` (`body.<mode>.status_<code>`), as is the request
   timeout (`body.<mode>.timeout`). The HTTP/1.1 connection is closed after each.
-- Planned: `--bad-slow-send`, `--bad-drop` (accepted, but fail at start as not implemented yet).
+- `--bad-slow-send RATE` (slowloris): the head (HTTP/1.1) or the body (`--bad-slow-send-part
+  body`, needs a request body; HTTP/2 and HTTP/3 only the body, as h2 and h3 send the head
+  at once) goes out in pieces of `--bad-slow-send-piece` bytes with `--bad-slow-send-gap`
+  between them; `--bad-slow-send-mode stall` sends the first half, then nothing more. A
+  server may wait for the whole slow request: its answer below 400 counts as `completed`;
+  400 and above (e.g. 408), a reset or a close as `ended_by_server`; the request timeout as
+  `unexpected` (`slow_send.timeout`). The HTTP/1.1 connection is closed after each.
+- Planned: `--bad-drop` (accepted, but fails at start as not implemented yet).
 
 Report fields, only with `--bad-<name>` options:
 
