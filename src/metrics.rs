@@ -312,431 +312,393 @@ pub fn deserialize_histogram_b64(b64: &str) -> Result<Histogram<u64>, String> {
         .map_err(|e| format!("histogram V2Deflate decode error: {e}"))
 }
 
-/// Merge multiple worker metrics into a single RunReport.
-#[allow(clippy::too_many_arguments)]
-pub fn merge_metrics(
-    workers: Vec<WorkerMetrics>,
-    elapsed: Duration,
-    proto: &str,
-    url: &str,
-    h3_backend: Option<&str>,
-    clients: usize,
-    threads: usize,
-    max_streams: u32,
-    mode: &str,
-    duration_s: f64,
-    metrics_sample: u32,
-    requests_target: u64,
-    rps_target: Option<f64>,
-    export_histograms: bool,
-    bad: Option<&BadConfig>,
-) -> RunReport {
-    let mut latency = new_histogram();
-    let mut ttfb = new_histogram();
-    let mut connect = new_histogram();
-    let mut requests_started = 0u64;
-    let mut requests_completed = 0u64;
-    let mut ok = 0u64;
-    let mut err_connect = 0u64;
-    let mut err_tls = 0u64;
-    let mut err_timeout = 0u64;
-    let mut err_http = 0u64;
-    let mut refused_retries = 0u64;
-    let mut hist_clamped = 0u64;
-    let mut bytes_in = 0u64;
-    let mut bytes_out = 0u64;
-    let mut connect_v4_count = 0u64;
-    let mut connect_v6_count = 0u64;
-    let mut connect_addr_counts: BTreeMap<String, u64> = BTreeMap::new();
-    let mut status_counts: BTreeMap<u16, u64> = BTreeMap::new();
-    let mut tls_protocol: Option<String> = None;
-    let mut tls_cipher: Option<String> = None;
-    let mut bad_run = bad.map(BadConfig::new_summary);
+/// The run's settings as the report shows them.
+pub struct ReportSettings<'a> {
+    pub proto: &'a str,
+    pub url: &'a str,
+    pub h3_backend: Option<&'a str>,
+    pub clients: usize,
+    pub threads: usize,
+    pub max_streams: u32,
+    pub mode: &'a str,
+    pub duration_s: f64,
+    pub metrics_sample: u32,
+    pub requests_target: u64,
+    /// Aggregate over all clients (`--rps * -c`).
+    pub rps_target: Option<f64>,
+}
 
-    for w in workers {
-        add_histogram(&mut latency, &w.latency_hist, "latency");
-        add_histogram(&mut ttfb, &w.ttfb_hist, "ttfb");
-        add_histogram(&mut connect, &w.connect_hist, "connect");
-        requests_started += w.requests_started;
-        requests_completed += w.requests_completed;
-        ok += w.ok;
-        err_connect += w.err_connect;
-        err_tls += w.err_tls;
-        err_timeout += w.err_timeout;
-        err_http += w.err_http;
-        refused_retries += w.refused_retries;
-        hist_clamped += w.hist_clamped;
-        bytes_in += w.bytes_in;
-        bytes_out += w.bytes_out;
-        connect_v4_count += w.connect_v4_count;
-        connect_v6_count += w.connect_v6_count;
-        if tls_protocol.is_none() {
-            tls_protocol = w.tls_protocol.clone();
+/// Sums of counters, maps and histograms, from workers (`merge_metrics`) or
+/// from reports (`merge_distributed_reports`); `into_report` derives the
+/// rest the same way for both.
+struct Totals {
+    latency: Histogram<u64>,
+    ttfb: Histogram<u64>,
+    connect: Histogram<u64>,
+    requests_started: u64,
+    requests_completed: u64,
+    ok: u64,
+    err_connect: u64,
+    err_tls: u64,
+    err_timeout: u64,
+    err_http: u64,
+    refused_retries: u64,
+    hist_clamped: u64,
+    bytes_in: u64,
+    bytes_out: u64,
+    connect_v4_count: u64,
+    connect_v6_count: u64,
+    connect_addr_counts: BTreeMap<String, u64>,
+    status_counts: BTreeMap<u16, u64>,
+    tls_protocol: Option<String>,
+    tls_cipher: Option<String>,
+    bad_run: Option<BadSummary>,
+}
+
+impl Totals {
+    fn new(bad_run: Option<BadSummary>) -> Self {
+        Self {
+            latency: new_histogram(),
+            ttfb: new_histogram(),
+            connect: new_histogram(),
+            requests_started: 0,
+            requests_completed: 0,
+            ok: 0,
+            err_connect: 0,
+            err_tls: 0,
+            err_timeout: 0,
+            err_http: 0,
+            refused_retries: 0,
+            hist_clamped: 0,
+            bytes_in: 0,
+            bytes_out: 0,
+            connect_v4_count: 0,
+            connect_v6_count: 0,
+            connect_addr_counts: BTreeMap::new(),
+            status_counts: BTreeMap::new(),
+            tls_protocol: None,
+            tls_cipher: None,
+            bad_run,
         }
-        if tls_cipher.is_none() {
-            tls_cipher = w.tls_cipher.clone();
+    }
+
+    /// The counters both `WorkerMetrics` and `RunReport` have.
+    #[allow(clippy::too_many_arguments)]
+    fn add_counters(
+        &mut self,
+        requests_started: u64,
+        requests_completed: u64,
+        ok: u64,
+        errors: [u64; 4],
+        refused_retries: u64,
+        hist_clamped: u64,
+        bytes: [u64; 2],
+        connects_v4_v6: [u64; 2],
+    ) {
+        let [err_connect, err_tls, err_timeout, err_http] = errors;
+        let [bytes_in, bytes_out] = bytes;
+        let [connect_v4_count, connect_v6_count] = connects_v4_v6;
+        self.requests_started += requests_started;
+        self.requests_completed += requests_completed;
+        self.ok += ok;
+        self.err_connect += err_connect;
+        self.err_tls += err_tls;
+        self.err_timeout += err_timeout;
+        self.err_http += err_http;
+        self.refused_retries += refused_retries;
+        self.hist_clamped += hist_clamped;
+        self.bytes_in += bytes_in;
+        self.bytes_out += bytes_out;
+        self.connect_v4_count += connect_v4_count;
+        self.connect_v6_count += connect_v6_count;
+    }
+
+    fn add_tls(&mut self, protocol: &Option<String>, cipher: &Option<String>) {
+        if self.tls_protocol.is_none() {
+            self.tls_protocol.clone_from(protocol);
         }
+        if self.tls_cipher.is_none() {
+            self.tls_cipher.clone_from(cipher);
+        }
+    }
+
+    fn add_worker(&mut self, w: WorkerMetrics) {
+        add_histogram(&mut self.latency, &w.latency_hist, "latency");
+        add_histogram(&mut self.ttfb, &w.ttfb_hist, "ttfb");
+        add_histogram(&mut self.connect, &w.connect_hist, "connect");
+        self.add_counters(
+            w.requests_started,
+            w.requests_completed,
+            w.ok,
+            [w.err_connect, w.err_tls, w.err_timeout, w.err_http],
+            w.refused_retries,
+            w.hist_clamped,
+            [w.bytes_in, w.bytes_out],
+            [w.connect_v4_count, w.connect_v6_count],
+        );
+        self.add_tls(&w.tls_protocol, &w.tls_cipher);
         for (status, &count) in w.status_counts_fast.iter().enumerate() {
             if count > 0 {
-                *status_counts.entry(status as u16).or_insert(0) += count;
+                *self.status_counts.entry(status as u16).or_insert(0) += count;
             }
         }
         for (status, count) in w.status_counts_other {
-            *status_counts.entry(status).or_insert(0) += count;
+            *self.status_counts.entry(status).or_insert(0) += count;
         }
         for (addr, count) in w.connect_addr_counts {
-            *connect_addr_counts.entry(addr).or_insert(0) += count;
+            *self.connect_addr_counts.entry(addr).or_insert(0) += count;
         }
-        if let (Some(into), Some(from)) = (bad_run.as_mut(), w.bad.as_deref()) {
+        if let (Some(into), Some(from)) = (self.bad_run.as_mut(), w.bad.as_deref()) {
             into.add(from);
         }
     }
 
-    let mut status_2xx = 0u64;
-    let mut status_3xx = 0u64;
-    let mut status_4xx = 0u64;
-    let mut status_5xx = 0u64;
-    for (&code, &count) in &status_counts {
-        match code {
-            200..=299 => status_2xx += count,
-            300..=399 => status_3xx += count,
-            400..=499 => status_4xx += count,
-            500..=599 => status_5xx += count,
-            _ => {}
+    fn add_report(&mut self, r: &RunReport) -> Result<(), String> {
+        for (name, b64, into) in [
+            ("latency", &r.latency_hist_b64, &mut self.latency),
+            ("ttfb", &r.ttfb_hist_b64, &mut self.ttfb),
+            ("connect", &r.connect_hist_b64, &mut self.connect),
+        ] {
+            if let Some(b64) = b64 {
+                let h = deserialize_histogram_b64(b64)?;
+                into.add(&h).map_err(|e| format!("{name} merge: {e}"))?;
+            }
         }
+        self.add_counters(
+            r.requests_started,
+            r.requests_completed,
+            r.ok,
+            [r.err_connect, r.err_tls, r.err_timeout, r.err_http],
+            r.refused_retries,
+            r.hist_clamped,
+            [r.bytes_in, r.bytes_out],
+            [r.connect_v4_count, r.connect_v6_count],
+        );
+        self.add_tls(&r.tls_protocol, &r.tls_cipher);
+        for (&code, &count) in &r.status_counts {
+            *self.status_counts.entry(code).or_insert(0) += count;
+        }
+        for (addr, &count) in &r.connect_addr_counts {
+            *self.connect_addr_counts.entry(addr.clone()).or_insert(0) += count;
+        }
+        if let Some(from) = &r.bad_run {
+            match self.bad_run.as_mut() {
+                Some(into) => into.add(from),
+                None => self.bad_run = Some(from.clone()),
+            }
+        }
+        Ok(())
     }
 
-    let elapsed_s = elapsed.as_secs_f64();
-    let rps = if elapsed_s > 0.0 {
-        requests_completed as f64 / elapsed_s
-    } else {
-        0.0
-    };
-    let started_rps = if elapsed_s > 0.0 {
-        requests_started as f64 / elapsed_s
-    } else {
-        0.0
-    };
-    let rps_target_achieved_pct = rps_target.map(|target| {
-        if target > 0.0 {
-            (started_rps / target) * 100.0
-        } else {
-            0.0
+    fn into_report(
+        self,
+        settings: ReportSettings<'_>,
+        elapsed_s: f64,
+        export_histograms: bool,
+    ) -> RunReport {
+        let mut status_2xx = 0u64;
+        let mut status_3xx = 0u64;
+        let mut status_4xx = 0u64;
+        let mut status_5xx = 0u64;
+        for (&code, &count) in &self.status_counts {
+            match code {
+                200..=299 => status_2xx += count,
+                300..=399 => status_3xx += count,
+                400..=499 => status_4xx += count,
+                500..=599 => status_5xx += count,
+                // 1xx are not final; others are not valid HTTP status codes.
+                // Both stay in status_counts only.
+                0..=199 | 600..=u16::MAX => {}
+            }
         }
-    });
-    let mbps_in = if elapsed_s > 0.0 {
-        (bytes_in as f64 * 8.0) / (elapsed_s * 1_000_000.0)
-    } else {
-        0.0
-    };
-    let mbps_out = if elapsed_s > 0.0 {
-        (bytes_out as f64 * 8.0) / (elapsed_s * 1_000_000.0)
-    } else {
-        0.0
-    };
 
-    RunReport {
-        proto: proto.to_string(),
-        url: url.to_string(),
-        h3_backend: h3_backend.map(str::to_string),
-        clients,
-        threads,
-        max_streams,
-        mode: mode.to_string(),
-        tls_protocol,
-        tls_cipher,
-        duration_s,
-        metrics_sample,
-        requests_target,
-        rps_target,
-        requests_started,
-        requests_completed,
-        ok,
-        err_total: err_connect + err_tls + err_timeout + err_http,
-        status_counts,
-        status_2xx,
-        status_3xx,
-        status_4xx,
-        status_5xx,
-        rps,
-        started_rps,
-        rps_target_achieved_pct,
-        bytes_in,
-        bytes_out,
-        mbps_in,
-        mbps_out,
-        latency_min_us: latency.min(),
-        latency_p50_us: latency.value_at_quantile(0.50),
-        latency_p90_us: latency.value_at_quantile(0.90),
-        latency_p99_us: latency.value_at_quantile(0.99),
-        latency_mean_us: latency.mean(),
-        latency_max_us: latency.max(),
-        latency_stdev_us: latency.stdev(),
-        ttfb_min_us: ttfb.min(),
-        ttfb_p50_us: ttfb.value_at_quantile(0.50),
-        ttfb_p90_us: ttfb.value_at_quantile(0.90),
-        ttfb_p99_us: ttfb.value_at_quantile(0.99),
-        ttfb_mean_us: ttfb.mean(),
-        ttfb_max_us: ttfb.max(),
-        ttfb_stdev_us: ttfb.stdev(),
-        connect_min_us: connect.min(),
-        connect_p50_us: connect.value_at_quantile(0.50),
-        connect_p90_us: connect.value_at_quantile(0.90),
-        connect_p99_us: connect.value_at_quantile(0.99),
-        connect_mean_us: connect.mean(),
-        connect_max_us: connect.max(),
-        connect_stdev_us: connect.stdev(),
-        connect_v4_count,
-        connect_v6_count,
-        connect_addr_counts,
-        err_connect,
-        err_tls,
-        err_timeout,
-        err_http,
-        refused_retries,
-        hist_clamped,
-        elapsed_s,
-        latency_hist_b64: if export_histograms {
-            serialize_histogram_b64(&latency)
-        } else {
-            None
-        },
-        ttfb_hist_b64: if export_histograms {
-            serialize_histogram_b64(&ttfb)
-        } else {
-            None
-        },
-        connect_hist_b64: if export_histograms {
-            serialize_histogram_b64(&connect)
-        } else {
-            None
-        },
-        bad_run,
+        let per_sec = |value: f64| {
+            if elapsed_s > 0.0 {
+                value / elapsed_s
+            } else {
+                0.0
+            }
+        };
+        let rps = per_sec(self.requests_completed as f64);
+        let started_rps = per_sec(self.requests_started as f64);
+        let rps_target_achieved_pct = settings.rps_target.map(|target| {
+            if target > 0.0 {
+                (started_rps / target) * 100.0
+            } else {
+                0.0
+            }
+        });
+        let mbps_in = per_sec(self.bytes_in as f64 * 8.0) / 1_000_000.0;
+        let mbps_out = per_sec(self.bytes_out as f64 * 8.0) / 1_000_000.0;
+        let export = |hist: &Histogram<u64>| {
+            if export_histograms {
+                serialize_histogram_b64(hist)
+            } else {
+                None
+            }
+        };
+        let (latency, ttfb, connect) = (&self.latency, &self.ttfb, &self.connect);
+
+        RunReport {
+            proto: settings.proto.to_string(),
+            url: settings.url.to_string(),
+            h3_backend: settings.h3_backend.map(str::to_string),
+            clients: settings.clients,
+            threads: settings.threads,
+            max_streams: settings.max_streams,
+            mode: settings.mode.to_string(),
+            tls_protocol: self.tls_protocol,
+            tls_cipher: self.tls_cipher,
+            duration_s: settings.duration_s,
+            metrics_sample: settings.metrics_sample,
+            requests_target: settings.requests_target,
+            rps_target: settings.rps_target,
+            requests_started: self.requests_started,
+            requests_completed: self.requests_completed,
+            ok: self.ok,
+            err_total: self.err_connect + self.err_tls + self.err_timeout + self.err_http,
+            status_counts: self.status_counts,
+            status_2xx,
+            status_3xx,
+            status_4xx,
+            status_5xx,
+            rps,
+            started_rps,
+            rps_target_achieved_pct,
+            bytes_in: self.bytes_in,
+            bytes_out: self.bytes_out,
+            mbps_in,
+            mbps_out,
+            latency_min_us: latency.min(),
+            latency_p50_us: latency.value_at_quantile(0.50),
+            latency_p90_us: latency.value_at_quantile(0.90),
+            latency_p99_us: latency.value_at_quantile(0.99),
+            latency_mean_us: latency.mean(),
+            latency_max_us: latency.max(),
+            latency_stdev_us: latency.stdev(),
+            ttfb_min_us: ttfb.min(),
+            ttfb_p50_us: ttfb.value_at_quantile(0.50),
+            ttfb_p90_us: ttfb.value_at_quantile(0.90),
+            ttfb_p99_us: ttfb.value_at_quantile(0.99),
+            ttfb_mean_us: ttfb.mean(),
+            ttfb_max_us: ttfb.max(),
+            ttfb_stdev_us: ttfb.stdev(),
+            connect_min_us: connect.min(),
+            connect_p50_us: connect.value_at_quantile(0.50),
+            connect_p90_us: connect.value_at_quantile(0.90),
+            connect_p99_us: connect.value_at_quantile(0.99),
+            connect_mean_us: connect.mean(),
+            connect_max_us: connect.max(),
+            connect_stdev_us: connect.stdev(),
+            connect_v4_count: self.connect_v4_count,
+            connect_v6_count: self.connect_v6_count,
+            connect_addr_counts: self.connect_addr_counts,
+            err_connect: self.err_connect,
+            err_tls: self.err_tls,
+            err_timeout: self.err_timeout,
+            err_http: self.err_http,
+            refused_retries: self.refused_retries,
+            hist_clamped: self.hist_clamped,
+            elapsed_s,
+            latency_hist_b64: export(latency),
+            ttfb_hist_b64: export(ttfb),
+            connect_hist_b64: export(connect),
+            bad_run: self.bad_run,
+        }
     }
+}
+
+/// Merge the metrics of all workers into one RunReport.
+pub fn merge_metrics(
+    workers: Vec<WorkerMetrics>,
+    elapsed: Duration,
+    settings: ReportSettings<'_>,
+    export_histograms: bool,
+    bad: Option<&BadConfig>,
+) -> RunReport {
+    let mut totals = Totals::new(bad.map(BadConfig::new_summary));
+    for w in workers {
+        totals.add_worker(w);
+    }
+    totals.into_report(settings, elapsed.as_secs_f64(), export_histograms)
 }
 
 /// Merge multiple distributed `RunReport`s (each from a different worker) into one.
 ///
 /// Histograms are deserialized from `*_hist_b64` fields, merged with `Histogram::add()`,
 /// and the merged report's percentile fields are recomputed from the combined histogram.
-/// Counters are summed. `elapsed_s` is taken as max across workers.
+/// Counters, clients, threads, `requests_target` and `rps_target` are summed;
+/// `elapsed_s` is the max across workers; the other settings come from the first report.
 /// The returned report has `*_hist_b64: None` (merged percentiles are sufficient).
 /// Called via FFI from `loadgen-ffi` crate.
-#[allow(dead_code)]
 pub fn merge_distributed_reports(reports: Vec<RunReport>) -> Result<RunReport, String> {
-    if reports.is_empty() {
+    let mut iter = reports.into_iter();
+    let Some(first) = iter.next() else {
         return Err("no reports to merge".to_string());
-    }
-    if reports.len() == 1 {
-        let mut r = reports.into_iter().next().unwrap();
+    };
+    let rest: Vec<RunReport> = iter.collect();
+    if rest.is_empty() {
+        let mut r = first;
         r.latency_hist_b64 = None;
         r.ttfb_hist_b64 = None;
         r.connect_hist_b64 = None;
         return Ok(r);
     }
 
-    let mut latency = new_histogram();
-    let mut ttfb = new_histogram();
-    let mut connect = new_histogram();
-
-    let mut requests_started = 0u64;
-    let mut requests_completed = 0u64;
-    let mut ok = 0u64;
-    let mut err_connect = 0u64;
-    let mut err_tls = 0u64;
-    let mut err_timeout = 0u64;
-    let mut err_http = 0u64;
-    let mut refused_retries = 0u64;
-    let mut hist_clamped = 0u64;
-    let mut bytes_in = 0u64;
-    let mut bytes_out = 0u64;
-    let mut connect_v4_count = 0u64;
-    let mut connect_v6_count = 0u64;
-    let mut connect_addr_counts: BTreeMap<String, u64> = BTreeMap::new();
-    let mut status_counts: BTreeMap<u16, u64> = BTreeMap::new();
+    let mut totals = Totals::new(None);
     let mut elapsed_s: f64 = 0.0;
-    let mut total_clients: usize = 0;
-    let mut total_threads: usize = 0;
-
-    // Take config from first report
-    let first = &reports[0];
-    let proto = first.proto.clone();
-    let url = first.url.clone();
-    let h3_backend = first.h3_backend.clone();
-    let max_streams = first.max_streams;
-    let mode = first.mode.clone();
-    let tls_protocol = first.tls_protocol.clone();
-    let tls_cipher = first.tls_cipher.clone();
-    let duration_s = first.duration_s;
-    let metrics_sample = first.metrics_sample;
-    let rps_target = first.rps_target;
-    let mut bad_run: Option<BadSummary> = None;
-
-    for r in &reports {
-        // Merge histograms
-        if let Some(ref b64) = r.latency_hist_b64 {
-            let h = deserialize_histogram_b64(b64)?;
-            latency.add(&h).map_err(|e| format!("latency merge: {e}"))?;
-        }
-        if let Some(ref b64) = r.ttfb_hist_b64 {
-            let h = deserialize_histogram_b64(b64)?;
-            ttfb.add(&h).map_err(|e| format!("ttfb merge: {e}"))?;
-        }
-        if let Some(ref b64) = r.connect_hist_b64 {
-            let h = deserialize_histogram_b64(b64)?;
-            connect.add(&h).map_err(|e| format!("connect merge: {e}"))?;
-        }
-
-        // Sum counters
-        requests_started += r.requests_started;
-        requests_completed += r.requests_completed;
-        ok += r.ok;
-        err_connect += r.err_connect;
-        err_tls += r.err_tls;
-        err_timeout += r.err_timeout;
-        err_http += r.err_http;
-        refused_retries += r.refused_retries;
-        hist_clamped += r.hist_clamped;
-        bytes_in += r.bytes_in;
-        bytes_out += r.bytes_out;
-        connect_v4_count += r.connect_v4_count;
-        connect_v6_count += r.connect_v6_count;
-        total_clients += r.clients;
-        total_threads += r.threads;
-
-        for (&code, &count) in &r.status_counts {
-            *status_counts.entry(code).or_insert(0) += count;
-        }
-        for (addr, &count) in &r.connect_addr_counts {
-            *connect_addr_counts.entry(addr.clone()).or_insert(0) += count;
-        }
-
-        if r.elapsed_s > elapsed_s {
-            elapsed_s = r.elapsed_s;
-        }
-        if let Some(from) = &r.bad_run {
-            match bad_run.as_mut() {
-                Some(into) => into.add(from),
-                None => bad_run = Some(from.clone()),
-            }
-        }
+    let mut clients = 0usize;
+    let mut threads = 0usize;
+    let mut requests_target = 0u64;
+    let mut rps_target = Some(0.0);
+    for r in std::iter::once(&first).chain(&rest) {
+        totals.add_report(r)?;
+        elapsed_s = elapsed_s.max(r.elapsed_s);
+        clients += r.clients;
+        threads += r.threads;
+        requests_target += r.requests_target;
+        rps_target = match (rps_target, r.rps_target) {
+            (Some(sum), Some(target)) => Some(sum + target),
+            // a worker without a target: no aggregate target
+            (Some(_), None) | (None, Some(_)) | (None, None) => None,
+        };
     }
 
-    let requests_target: u64 = reports.iter().map(|r| r.requests_target).sum();
-
-    let mut status_2xx = 0u64;
-    let mut status_3xx = 0u64;
-    let mut status_4xx = 0u64;
-    let mut status_5xx = 0u64;
-    for (&code, &count) in &status_counts {
-        match code {
-            200..=299 => status_2xx += count,
-            300..=399 => status_3xx += count,
-            400..=499 => status_4xx += count,
-            500..=599 => status_5xx += count,
-            _ => {}
-        }
-    }
-
-    let rps = if elapsed_s > 0.0 {
-        requests_completed as f64 / elapsed_s
-    } else {
-        0.0
-    };
-    let started_rps = if elapsed_s > 0.0 {
-        requests_started as f64 / elapsed_s
-    } else {
-        0.0
-    };
-    let rps_target_achieved_pct = rps_target.map(|target| {
-        if target > 0.0 {
-            (started_rps / target) * 100.0
-        } else {
-            0.0
-        }
-    });
-    let mbps_in = if elapsed_s > 0.0 {
-        (bytes_in as f64 * 8.0) / (elapsed_s * 1_000_000.0)
-    } else {
-        0.0
-    };
-    let mbps_out = if elapsed_s > 0.0 {
-        (bytes_out as f64 * 8.0) / (elapsed_s * 1_000_000.0)
-    } else {
-        0.0
-    };
-
-    Ok(RunReport {
-        proto,
-        url,
-        h3_backend,
-        clients: total_clients,
-        threads: total_threads,
-        max_streams,
-        mode,
-        tls_protocol,
-        tls_cipher,
-        duration_s,
-        metrics_sample,
+    let settings = ReportSettings {
+        proto: &first.proto,
+        url: &first.url,
+        h3_backend: first.h3_backend.as_deref(),
+        clients,
+        threads,
+        max_streams: first.max_streams,
+        mode: &first.mode,
+        duration_s: first.duration_s,
+        metrics_sample: first.metrics_sample,
         requests_target,
         rps_target,
-        requests_started,
-        requests_completed,
-        ok,
-        err_total: err_connect + err_tls + err_timeout + err_http,
-        status_counts,
-        status_2xx,
-        status_3xx,
-        status_4xx,
-        status_5xx,
-        rps,
-        started_rps,
-        rps_target_achieved_pct,
-        bytes_in,
-        bytes_out,
-        mbps_in,
-        mbps_out,
-        latency_min_us: latency.min(),
-        latency_p50_us: latency.value_at_quantile(0.50),
-        latency_p90_us: latency.value_at_quantile(0.90),
-        latency_p99_us: latency.value_at_quantile(0.99),
-        latency_mean_us: latency.mean(),
-        latency_max_us: latency.max(),
-        latency_stdev_us: latency.stdev(),
-        ttfb_min_us: ttfb.min(),
-        ttfb_p50_us: ttfb.value_at_quantile(0.50),
-        ttfb_p90_us: ttfb.value_at_quantile(0.90),
-        ttfb_p99_us: ttfb.value_at_quantile(0.99),
-        ttfb_mean_us: ttfb.mean(),
-        ttfb_max_us: ttfb.max(),
-        ttfb_stdev_us: ttfb.stdev(),
-        connect_min_us: connect.min(),
-        connect_p50_us: connect.value_at_quantile(0.50),
-        connect_p90_us: connect.value_at_quantile(0.90),
-        connect_p99_us: connect.value_at_quantile(0.99),
-        connect_mean_us: connect.mean(),
-        connect_max_us: connect.max(),
-        connect_stdev_us: connect.stdev(),
-        connect_v4_count,
-        connect_v6_count,
-        connect_addr_counts,
-        err_connect,
-        err_tls,
-        err_timeout,
-        err_http,
-        refused_retries,
-        hist_clamped,
-        elapsed_s,
-        latency_hist_b64: None,
-        ttfb_hist_b64: None,
-        connect_hist_b64: None,
-        bad_run,
-    })
+    };
+    Ok(totals.into_report(settings, elapsed_s, false))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn settings(rps_target: Option<f64>) -> ReportSettings<'static> {
+        ReportSettings {
+            proto: "h1",
+            url: "https://example.test/",
+            h3_backend: None,
+            clients: 1,
+            threads: 1,
+            max_streams: 1,
+            mode: "count",
+            duration_s: 0.0,
+            metrics_sample: 1,
+            requests_target: 10,
+            rps_target,
+        }
+    }
 
     fn basic_worker_metrics() -> WorkerMetrics {
         let mut w = WorkerMetrics::new();
@@ -777,17 +739,7 @@ mod tests {
         let report = merge_metrics(
             vec![basic_worker_metrics()],
             Duration::from_secs(2),
-            "h1",
-            "https://example.test/",
-            None,
-            1,
-            1,
-            1,
-            "count",
-            0.0,
-            1,
-            10,
-            Some(12.5),
+            settings(Some(12.5)),
             false,
             None,
         );
@@ -808,22 +760,42 @@ mod tests {
         let report = merge_metrics(
             vec![basic_worker_metrics()],
             Duration::from_secs(2),
-            "h1",
-            "https://example.test/",
-            None,
-            1,
-            1,
-            1,
-            "count",
-            0.0,
-            1,
-            10,
-            None,
+            settings(None),
             false,
             None,
         );
 
         assert_eq!(report.rps_target, None);
         assert_eq!(report.rps_target_achieved_pct, None);
+    }
+
+    #[test]
+    fn distributed_merge_sums_workers() {
+        let one = || {
+            let mut r = merge_metrics(
+                vec![basic_worker_metrics()],
+                Duration::from_secs(2),
+                settings(Some(12.5)),
+                true,
+                None,
+            );
+            r.status_counts.insert(101, 1);
+            r
+        };
+        let merged = merge_distributed_reports(vec![one(), one()]).expect("merge");
+        assert_eq!(merged.clients, 2);
+        assert_eq!(merged.requests_target, 20);
+        assert_eq!(merged.requests_completed, 20);
+        assert_eq!(merged.status_2xx, 20);
+        assert_eq!(merged.status_counts.get(&101).copied(), Some(2));
+        assert!((merged.rps - 10.0).abs() < 1e-9);
+        assert_eq!(merged.rps_target, Some(25.0));
+        assert_eq!(merged.rps_target_achieved_pct, Some(80.0));
+        assert_eq!(merged.latency_p50_us, 100);
+        assert_eq!(merged.latency_hist_b64, None);
+        assert_eq!(
+            merged.connect_addr_counts.get("127.0.0.1:443").copied(),
+            Some(2)
+        );
     }
 }
