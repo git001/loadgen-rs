@@ -325,8 +325,7 @@ pub fn merge_metrics(
         if tls_cipher.is_none() {
             tls_cipher = w.tls_cipher.clone();
         }
-        for status in 0..STATUS_FASTPATH_MAX {
-            let count = w.status_counts_fast[status];
+        for (status, &count) in w.status_counts_fast.iter().enumerate() {
             if count > 0 {
                 *status_counts.entry(status as u16).or_insert(0) += count;
             }

@@ -617,11 +617,10 @@ async fn run_h3_lane_once(
     }
 }
 
+/// Takes one request from the shared budget; false when it is used up.
 fn try_take_budget(budget: &AtomicU64) -> bool {
     budget
-        .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |v| {
-            if v > 0 { Some(v - 1) } else { None }
-        })
+        .try_update(Ordering::Relaxed, Ordering::Relaxed, |v| v.checked_sub(1))
         .is_ok()
 }
 
