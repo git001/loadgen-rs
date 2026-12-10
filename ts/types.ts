@@ -20,6 +20,8 @@ export interface BenchConfig {
   max_streams?: number;
   connect_timeout_s?: number;
   request_timeout_s?: number;
+  /** As `--retry-refused`: resend requests the server did not process (H2), 0 = never. */
+  retry_refused?: number;
   rps?: number;
   insecure?: boolean;
   tls_ciphers?: string;
@@ -52,6 +54,8 @@ export interface RunReport {
   latency_p99_us: number;
   latency_mean_us: number;
   latency_max_us: number;
+  /** Requests resent as the server did not process them; absent in older reports. */
+  refused_retries?: number;
   elapsed_s: number;
   [key: string]: unknown;
 }

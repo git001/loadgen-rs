@@ -181,6 +181,7 @@ loadgen-rs -n 100 -c 4 -k --alpn-list=h2 https://self-signed.example.com/
 | `-6, --v6` | Force IPv6 for DNS resolution/connect | false |
 | `--connect-timeout <dur>` | Connection timeout | 10s |
 | `--request-timeout <dur>` | Per-request timeout | 30s |
+| `--retry-refused <N>` | Resend a request the server did not process (H2 `REFUSED_STREAM`, or a stream above `GOAWAY`; RFC 9113 8.7) up to N times; 0 counts it as failed, as h2load does | 0 |
 | `--tcp-quickack` | Enable TCP_QUICKACK on Linux for H1/H2 sockets (best-effort) | false |
 | `--method <METHOD>` | HTTP method | GET |
 | `-H, --header <H>` | Additional headers (repeatable) | — |
@@ -258,6 +259,7 @@ One JSON line per run. All fields from `RunReport`:
   "err_tls": 0,
   "err_timeout": 0,
   "err_http": 0,
+  "refused_retries": 0,
   "elapsed_s": 0.311286
 }
 ```
