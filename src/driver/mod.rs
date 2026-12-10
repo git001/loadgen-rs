@@ -2,7 +2,9 @@ pub mod h1_raw;
 pub mod h2;
 pub mod h3;
 
+use std::future::Future;
 use std::net::SocketAddr;
+use std::pin::Pin;
 use std::time::Duration;
 
 use bytes::Bytes;
@@ -290,7 +292,16 @@ impl Connection {
         match self {
             Connection::H1Raw(c) => c.send_request(config, fault).await,
             Connection::H2(c) => c.send_request(config, fault).await,
-            Connection::H3(c) => c.send_request(config, fault).await,
+            // HTTP/3: a fault goes its own way (boxed dyn future), so that
+            // this future keeps the size of the normal request
+            Connection::H3(c) => match fault {
+                None => c.send_request(config).await.map(Exchange::Response),
+                Some(fault) => {
+                    let fault_future: Pin<Box<dyn Future<Output = _> + '_>> =
+                        Box::pin(c.send_fault(config, fault));
+                    fault_future.await.map(Exchange::Fault)
+                }
+            },
         }
     }
 }
