@@ -288,6 +288,13 @@ Stable header + one data row per run. Same fields as JSONL.
 podman build -t loadgen-rs -f Containerfile .
 ```
 
+The image is built for any CPU of its architecture. For a local image tuned to the build
+host (not portable to other CPUs):
+
+```bash
+podman build --build-arg RUSTFLAGS="-C target-cpu=native" -t loadgen-rs -f Containerfile .
+```
+
 ### Run
 
 ```bash
