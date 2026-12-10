@@ -199,7 +199,10 @@ impl H2Factory {
     pub async fn connect(&self) -> Result<H2Connection, RequestError> {
         let (tcp, remote_addr) =
             connect_tcp_with_fallback(&self.server_addrs, self.connect_timeout).await?;
-        let _ = tcp.set_nodelay(true);
+        if let Err(e) = tcp.set_nodelay(true) {
+            // without TCP_NODELAY, Nagle delays small writes: latencies skew
+            tracing::warn!("Failed to set TCP_NODELAY: {e}");
+        }
         maybe_enable_tcp_quickack(&tcp, self.tcp_quickack);
 
         let (io, tls_info): (BoxIo, TlsInfo) = if self.use_tls {

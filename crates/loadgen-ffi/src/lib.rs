@@ -814,7 +814,7 @@ pub extern "C" fn loadgen_step_snapshot(session_handle: *mut c_void) -> *mut c_c
 
 #[unsafe(no_mangle)]
 pub extern "C" fn loadgen_step_session_reset(session_handle: *mut c_void) {
-    let _ = std::panic::catch_unwind(|| {
+    let outcome = std::panic::catch_unwind(|| {
         if session_handle.is_null() {
             set_last_error("session_handle is null");
             return;
@@ -826,6 +826,9 @@ pub extern "C" fn loadgen_step_session_reset(session_handle: *mut c_void) {
             Err(e) => set_last_error(e),
         }
     });
+    if outcome.is_err() {
+        set_last_error("panic in loadgen_step_session_reset");
+    }
 }
 
 #[unsafe(no_mangle)]

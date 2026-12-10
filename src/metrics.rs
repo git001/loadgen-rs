@@ -10,6 +10,34 @@ use serde::{Deserialize, Serialize};
 
 const STATUS_FASTPATH_MAX: usize = 600;
 
+/// Highest value (µs) the latency/TTFB/connect histograms hold: 1 hour,
+/// above any sensible --request-timeout. Larger values are clamped to it
+/// and counted in `hist_clamped`.
+pub const HIST_MAX_US: u64 = 3_600_000_000;
+
+/// A histogram from 1 µs to `HIST_MAX_US` with 3 significant digits.
+pub fn new_histogram() -> Histogram<u64> {
+    Histogram::new_with_bounds(1, HIST_MAX_US, 3).expect("valid histogram bounds")
+}
+
+/// Records `value_us`, clamped to the histogram's highest value; counts a
+/// clamped value in `clamped` instead of dropping it.
+fn record_clamped(hist: &mut Histogram<u64>, value_us: u64, clamped: &mut u64) {
+    if value_us > hist.high() {
+        *clamped += 1;
+    }
+    hist.saturating_record(value_us);
+}
+
+/// Adds `from` into `into`. Histograms of this crate share their bounds, so
+/// this cannot fail; if it does, the values of `from` are missing from the
+/// percentiles, which is logged instead of dropped silently.
+pub fn add_histogram(into: &mut Histogram<u64>, from: &Histogram<u64>, name: &str) {
+    if let Err(e) = into.add(from) {
+        tracing::error!("{name} histogram merge failed, its percentiles miss values: {e:?}");
+    }
+}
+
 /// Per-worker metrics collected during a benchmark run.
 /// Each worker/connection task owns one of these — no locks needed.
 pub struct WorkerMetrics {
@@ -25,6 +53,8 @@ pub struct WorkerMetrics {
     pub err_http: u64,
     /// Requests sent again as the server did not process them.
     pub refused_retries: u64,
+    /// Latency/TTFB/connect values above `HIST_MAX_US`, recorded clamped.
+    pub hist_clamped: u64,
     pub bytes_in: u64,
     pub bytes_out: u64,
     pub connect_v4_count: u64,
@@ -45,10 +75,9 @@ impl Default for WorkerMetrics {
 impl WorkerMetrics {
     pub fn new() -> Self {
         Self {
-            // Record latencies up to 60 seconds with 3 significant digits
-            latency_hist: Histogram::new_with_bounds(1, 60_000_000, 3).unwrap(),
-            ttfb_hist: Histogram::new_with_bounds(1, 60_000_000, 3).unwrap(),
-            connect_hist: Histogram::new_with_bounds(1, 60_000_000, 3).unwrap(),
+            latency_hist: new_histogram(),
+            ttfb_hist: new_histogram(),
+            connect_hist: new_histogram(),
             requests_started: 0,
             requests_completed: 0,
             ok: 0,
@@ -57,6 +86,7 @@ impl WorkerMetrics {
             err_timeout: 0,
             err_http: 0,
             refused_retries: 0,
+            hist_clamped: 0,
             bytes_in: 0,
             bytes_out: 0,
             connect_v4_count: 0,
@@ -82,8 +112,8 @@ impl WorkerMetrics {
         self.requests_completed += 1;
         self.ok += 1;
         if record_timing {
-            let _ = self.latency_hist.record(latency_us);
-            let _ = self.ttfb_hist.record(ttfb_us);
+            record_clamped(&mut self.latency_hist, latency_us, &mut self.hist_clamped);
+            record_clamped(&mut self.ttfb_hist, ttfb_us, &mut self.hist_clamped);
         }
         self.bytes_in += bytes_in;
         self.bytes_out += bytes_out;
@@ -97,7 +127,7 @@ impl WorkerMetrics {
 
     /// Record a connection timing.
     pub fn record_connect(&mut self, connect_us: u64, remote_addr: Option<SocketAddr>) {
-        let _ = self.connect_hist.record(connect_us);
+        record_clamped(&mut self.connect_hist, connect_us, &mut self.hist_clamped);
         if let Some(addr) = remote_addr {
             match addr {
                 SocketAddr::V4(_) => self.connect_v4_count += 1,
@@ -223,6 +253,11 @@ pub struct RunReport {
     /// (`--retry-refused`); added later, absent in older reports.
     #[serde(default)]
     pub refused_retries: u64,
+    /// Latency/TTFB/connect values above 1 hour, recorded as 1 hour (so
+    /// `*_max_us` is then a lower bound); added later, absent in older
+    /// reports.
+    #[serde(default)]
+    pub hist_clamped: u64,
 
     // Actual elapsed time
     pub elapsed_s: f64,
@@ -283,9 +318,9 @@ pub fn merge_metrics(
     rps_target: Option<f64>,
     export_histograms: bool,
 ) -> RunReport {
-    let mut latency = Histogram::new_with_bounds(1, 60_000_000, 3).unwrap();
-    let mut ttfb = Histogram::new_with_bounds(1, 60_000_000, 3).unwrap();
-    let mut connect = Histogram::new_with_bounds(1, 60_000_000, 3).unwrap();
+    let mut latency = new_histogram();
+    let mut ttfb = new_histogram();
+    let mut connect = new_histogram();
     let mut requests_started = 0u64;
     let mut requests_completed = 0u64;
     let mut ok = 0u64;
@@ -294,6 +329,7 @@ pub fn merge_metrics(
     let mut err_timeout = 0u64;
     let mut err_http = 0u64;
     let mut refused_retries = 0u64;
+    let mut hist_clamped = 0u64;
     let mut bytes_in = 0u64;
     let mut bytes_out = 0u64;
     let mut connect_v4_count = 0u64;
@@ -304,9 +340,9 @@ pub fn merge_metrics(
     let mut tls_cipher: Option<String> = None;
 
     for w in workers {
-        let _ = latency.add(&w.latency_hist);
-        let _ = ttfb.add(&w.ttfb_hist);
-        let _ = connect.add(&w.connect_hist);
+        add_histogram(&mut latency, &w.latency_hist, "latency");
+        add_histogram(&mut ttfb, &w.ttfb_hist, "ttfb");
+        add_histogram(&mut connect, &w.connect_hist, "connect");
         requests_started += w.requests_started;
         requests_completed += w.requests_completed;
         ok += w.ok;
@@ -315,6 +351,7 @@ pub fn merge_metrics(
         err_timeout += w.err_timeout;
         err_http += w.err_http;
         refused_retries += w.refused_retries;
+        hist_clamped += w.hist_clamped;
         bytes_in += w.bytes_in;
         bytes_out += w.bytes_out;
         connect_v4_count += w.connect_v4_count;
@@ -440,6 +477,7 @@ pub fn merge_metrics(
         err_timeout,
         err_http,
         refused_retries,
+        hist_clamped,
         elapsed_s,
         latency_hist_b64: if export_histograms {
             serialize_histogram_b64(&latency)
@@ -479,12 +517,9 @@ pub fn merge_distributed_reports(reports: Vec<RunReport>) -> Result<RunReport, S
         return Ok(r);
     }
 
-    let mut latency = Histogram::<u64>::new_with_bounds(1, 60_000_000, 3)
-        .map_err(|e| format!("histogram init: {e}"))?;
-    let mut ttfb = Histogram::<u64>::new_with_bounds(1, 60_000_000, 3)
-        .map_err(|e| format!("histogram init: {e}"))?;
-    let mut connect = Histogram::<u64>::new_with_bounds(1, 60_000_000, 3)
-        .map_err(|e| format!("histogram init: {e}"))?;
+    let mut latency = new_histogram();
+    let mut ttfb = new_histogram();
+    let mut connect = new_histogram();
 
     let mut requests_started = 0u64;
     let mut requests_completed = 0u64;
@@ -494,6 +529,7 @@ pub fn merge_distributed_reports(reports: Vec<RunReport>) -> Result<RunReport, S
     let mut err_timeout = 0u64;
     let mut err_http = 0u64;
     let mut refused_retries = 0u64;
+    let mut hist_clamped = 0u64;
     let mut bytes_in = 0u64;
     let mut bytes_out = 0u64;
     let mut connect_v4_count = 0u64;
@@ -541,6 +577,7 @@ pub fn merge_distributed_reports(reports: Vec<RunReport>) -> Result<RunReport, S
         err_timeout += r.err_timeout;
         err_http += r.err_http;
         refused_retries += r.refused_retries;
+        hist_clamped += r.hist_clamped;
         bytes_in += r.bytes_in;
         bytes_out += r.bytes_out;
         connect_v4_count += r.connect_v4_count;
@@ -663,6 +700,7 @@ pub fn merge_distributed_reports(reports: Vec<RunReport>) -> Result<RunReport, S
         err_timeout,
         err_http,
         refused_retries,
+        hist_clamped,
         elapsed_s,
         latency_hist_b64: None,
         ttfb_hist_b64: None,
@@ -682,10 +720,30 @@ mod tests {
         w.bytes_in = 1024;
         w.bytes_out = 128;
         w.status_counts_fast[200] = 10;
-        let _ = w.latency_hist.record(100);
-        let _ = w.ttfb_hist.record(50);
+        w.latency_hist.record(100).expect("in range");
+        w.ttfb_hist.record(50).expect("in range");
         w.record_connect(25, Some(SocketAddr::from(([127, 0, 0, 1], 443))));
         w
+    }
+
+    #[test]
+    fn long_latencies_are_kept_and_clamped_values_counted() {
+        let mut w = WorkerMetrics::new();
+        // 90 s: above the former 60 s bound, which dropped it silently
+        w.record_success(200, 90_000_000, 1_000, 0, 0, true);
+        assert_eq!(w.latency_hist.len(), 1);
+        assert_eq!(w.hist_clamped, 0);
+        assert!(w.latency_hist.max() >= 90_000_000);
+
+        // 2 h: above HIST_MAX_US, recorded as about 1 h and counted
+        w.record_success(200, 7_200_000_000, 1_000, 0, 0, true);
+        assert_eq!(w.latency_hist.len(), 2);
+        assert_eq!(w.hist_clamped, 1);
+        assert!(w.latency_hist.max() >= HIST_MAX_US);
+        assert!(w.latency_hist.max() < 7_200_000_000);
+
+        w.record_connect(HIST_MAX_US + 1, None);
+        assert_eq!(w.hist_clamped, 2);
     }
 
     #[test]

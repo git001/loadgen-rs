@@ -260,9 +260,13 @@ One JSON line per run. All fields from `RunReport`:
   "err_timeout": 0,
   "err_http": 0,
   "refused_retries": 0,
+  "hist_clamped": 0,
   "elapsed_s": 0.311286
 }
 ```
+
+Latency, TTFB and connect histograms hold values up to 1 hour; larger values are recorded as
+1 hour and counted in `hist_clamped` (then `*_max_us` is a lower bound).
 
 Optional fields (omitted when absent): `h3_backend`, `rps_target`, `rps_target_achieved_pct`,
 `latency_hist_b64`, `ttfb_hist_b64`, `connect_hist_b64` (V2-Deflate base64 histograms for distributed merge).

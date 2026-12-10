@@ -10,7 +10,7 @@ use futures_util::stream::{FuturesUnordered, StreamExt};
 use crate::driver::{
     Connection, ConnectionFactory, RequestConfig, RequestError, RequestResult, Retry,
 };
-use crate::metrics::{ErrorClass, WorkerMetrics};
+use crate::metrics::{ErrorClass, WorkerMetrics, add_histogram};
 
 static FIRST_REQUEST_ERROR_LOGGED: Once = Once::new();
 const IDLE_SLEEP: Duration = Duration::from_millis(1);
@@ -625,9 +625,9 @@ fn try_take_budget(budget: &AtomicU64) -> bool {
 }
 
 fn merge_worker_metrics(into: &mut WorkerMetrics, mut from: WorkerMetrics) {
-    let _ = into.latency_hist.add(&from.latency_hist);
-    let _ = into.ttfb_hist.add(&from.ttfb_hist);
-    let _ = into.connect_hist.add(&from.connect_hist);
+    add_histogram(&mut into.latency_hist, &from.latency_hist, "latency");
+    add_histogram(&mut into.ttfb_hist, &from.ttfb_hist, "ttfb");
+    add_histogram(&mut into.connect_hist, &from.connect_hist, "connect");
     into.requests_started += from.requests_started;
     into.requests_completed += from.requests_completed;
     into.ok += from.ok;
@@ -636,6 +636,7 @@ fn merge_worker_metrics(into: &mut WorkerMetrics, mut from: WorkerMetrics) {
     into.err_timeout += from.err_timeout;
     into.err_http += from.err_http;
     into.refused_retries += from.refused_retries;
+    into.hist_clamped += from.hist_clamped;
     into.bytes_in += from.bytes_in;
     into.bytes_out += from.bytes_out;
     into.connect_v4_count += from.connect_v4_count;

@@ -144,6 +144,7 @@ pub fn tls_info_from_rustls_conn(conn: &ClientConnection) -> TlsInfo {
     TlsInfo { protocol, cipher }
 }
 
+#[cfg_attr(not(target_os = "linux"), allow(unused_variables))]
 pub fn maybe_enable_tcp_quickack(stream: &TcpStream, enabled: bool) {
     if !enabled {
         return;
@@ -170,11 +171,6 @@ pub fn maybe_enable_tcp_quickack(stream: &TcpStream, enabled: bool) {
                 std::io::Error::last_os_error()
             );
         }
-    }
-
-    #[cfg(not(target_os = "linux"))]
-    {
-        let _ = stream;
     }
 }
 

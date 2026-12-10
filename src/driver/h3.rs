@@ -9,6 +9,36 @@ use crate::tls;
 
 use super::{IpVersion, RequestConfig, RequestError, RequestResult, TlsInfo};
 
+/// UDP socket buffer size asked for QUIC (send and receive).
+const UDP_BUFFER_BYTES: usize = 4 * 1024 * 1024;
+
+static UDP_BUFFER_CAP_LOGGED: std::sync::Once = std::sync::Once::new();
+
+/// Asks for `UDP_BUFFER_BYTES` socket buffers. The kernel caps them
+/// silently (Linux: net.core.wmem_max / rmem_max, about 208 KiB by
+/// default), which can limit HTTP/3 throughput: say so once.
+fn set_udp_buffer_sizes(socket: &socket2::Socket) {
+    if let Err(e) = socket.set_send_buffer_size(UDP_BUFFER_BYTES) {
+        tracing::warn!("Failed to set UDP send buffer size: {e}");
+    }
+    if let Err(e) = socket.set_recv_buffer_size(UDP_BUFFER_BYTES) {
+        tracing::warn!("Failed to set UDP receive buffer size: {e}");
+    }
+    // Linux reports twice the size it grants (bookkeeping overhead)
+    let granted = |size: std::io::Result<usize>| size.map(|s| s / 2).unwrap_or(0);
+    let send = granted(socket.send_buffer_size());
+    let recv = granted(socket.recv_buffer_size());
+    if send < UDP_BUFFER_BYTES || recv < UDP_BUFFER_BYTES {
+        UDP_BUFFER_CAP_LOGGED.call_once(|| {
+            tracing::warn!(
+                "UDP buffers capped by the kernel: send={send} recv={recv} bytes, asked {UDP_BUFFER_BYTES}; \
+                 HTTP/3 throughput may be limited (Linux: sysctl -w net.core.rmem_max={UDP_BUFFER_BYTES} \
+                 net.core.wmem_max={UDP_BUFFER_BYTES})"
+            );
+        });
+    }
+}
+
 #[derive(Debug, Clone)]
 pub enum H3Connection {
     Quinn(H3QuinnConnection),
@@ -295,9 +325,7 @@ impl H3QuinnFactory {
         socket
             .bind(&local_bind_addr.into())
             .map_err(|e| RequestError::connect(format!("UDP socket bind failed: {e}")))?;
-        // Best-effort: kernel may cap to net.core.wmem_max / rmem_max.
-        let _ = socket.set_send_buffer_size(4 * 1024 * 1024);
-        let _ = socket.set_recv_buffer_size(4 * 1024 * 1024);
+        set_udp_buffer_sizes(&socket);
 
         let runtime = quinn::default_runtime()
             .ok_or_else(|| RequestError::connect("No async runtime found for quinn"))?;

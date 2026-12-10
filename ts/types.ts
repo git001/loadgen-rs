@@ -56,6 +56,8 @@ export interface RunReport {
   latency_max_us: number;
   /** Requests resent as the server did not process them; absent in older reports. */
   refused_retries?: number;
+  /** Latency/TTFB/connect values above 1 h, recorded as 1 h; absent in older reports. */
+  hist_clamped?: number;
   elapsed_s: number;
   [key: string]: unknown;
 }

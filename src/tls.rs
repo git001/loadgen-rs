@@ -303,7 +303,7 @@ xIws7QnQMxbmkfDllZjC\n\
         let path = write_temp(name, data);
         let mut store = rustls::RootCertStore::empty();
         let result = load_ca_file_into_store(&mut store, &path);
-        let _ = std::fs::remove_file(&path);
+        std::fs::remove_file(&path).expect("remove temp file");
         if let Ok(n) = result {
             assert_eq!(store.len(), n);
         }

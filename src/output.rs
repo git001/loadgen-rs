@@ -43,7 +43,7 @@ fn format_csv(report: &RunReport) -> Result<String> {
                   ttfb_min_us,ttfb_p50_us,ttfb_p90_us,ttfb_p99_us,ttfb_mean_us,ttfb_max_us,ttfb_stdev_us,\
                   connect_min_us,connect_p50_us,connect_p90_us,connect_p99_us,connect_mean_us,connect_max_us,connect_stdev_us,\
                   err_connect,err_tls,err_timeout,err_http,elapsed_s,started_rps,rps_target_achieved_pct,\
-                  connect_v4_count,connect_v6_count,connect_addrs,refused_retries";
+                  connect_v4_count,connect_v6_count,connect_addrs,refused_retries,hist_clamped";
 
     let data = vec![
         report.proto.clone(),
@@ -102,6 +102,7 @@ fn format_csv(report: &RunReport) -> Result<String> {
         report.connect_v6_count.to_string(),
         format_connect_addrs(&report.connect_addr_counts),
         report.refused_retries.to_string(),
+        report.hist_clamped.to_string(),
     ]
     .join(",");
 
@@ -237,6 +238,12 @@ pub fn print_summary(report: &RunReport) {
             report.refused_retries
         );
     }
+    if report.hist_clamped > 0 {
+        println!(
+            "Clamped:          {} latency/TTFB/connect values above 1 h, recorded as 1 h (max is a lower bound)",
+            report.hist_clamped
+        );
+    }
     if !report.status_counts.is_empty() {
         println!(
             "Status classes:   2xx={} 3xx={} 4xx={} 5xx={}",
@@ -366,6 +373,7 @@ mod tests {
             err_timeout: 0,
             err_http: 0,
             refused_retries: 0,
+            hist_clamped: 0,
             elapsed_s: 1.0,
             latency_hist_b64: None,
             ttfb_hist_b64: None,
@@ -380,8 +388,8 @@ mod tests {
         let header = lines.next().expect("header line should exist");
         let data = lines.next().expect("data line should exist");
         assert!(header.ends_with(
-            "elapsed_s,started_rps,rps_target_achieved_pct,connect_v4_count,connect_v6_count,connect_addrs,refused_retries"
+            "elapsed_s,started_rps,rps_target_achieved_pct,connect_v4_count,connect_v6_count,connect_addrs,refused_retries,hist_clamped"
         ));
-        assert!(data.ends_with(",100.00,100.00,1,0,127.0.0.1:443=1,0"));
+        assert!(data.ends_with(",100.00,100.00,1,0,127.0.0.1:443=1,0,0"));
     }
 }
