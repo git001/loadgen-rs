@@ -28,7 +28,6 @@ tokio-rustls = "0.26"
 # aws-lc-rs: rustls' default provider; key exchange prefers X25519MLKEM768
 # (post-quantum hybrid), as OpenSSL >= 3.5 does
 rustls = { version = "0.23", default-features = false, features = ["std", "aws_lc_rs", "prefer-post-quantum", "logging", "tls12"] }
-rustls-pemfile = "2"
 webpki-roots = "1"
 
 # HTTP/3 (QUIC)

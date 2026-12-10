@@ -1,9 +1,10 @@
+use std::path::Path;
 use std::sync::Arc;
-use std::{io::Cursor, path::Path};
 
 use anyhow::{Context, Result};
 use rustls::crypto::aws_lc_rs as crypto_provider;
-use rustls::pki_types::ServerName;
+use rustls::pki_types::pem::PemObject;
+use rustls::pki_types::{CertificateDer, ServerName};
 
 use crate::cli::Protocol;
 
@@ -151,9 +152,9 @@ fn load_ca_file_into_store(root_store: &mut rustls::RootCertStore, file: &Path) 
     let bytes = std::fs::read(file)
         .with_context(|| format!("Failed to read custom CA file '{}'", file.display()))?;
 
-    let mut reader = Cursor::new(bytes.as_slice());
     let mut added = 0usize;
-    for cert in rustls_pemfile::certs(&mut reader) {
+    // other PEM sections (keys, CRLs, ...) are skipped
+    for cert in CertificateDer::pem_slice_iter(&bytes) {
         let cert = cert.with_context(|| {
             format!(
                 "Failed to parse certificate entry in custom CA file '{}'",
@@ -172,7 +173,7 @@ fn load_ca_file_into_store(root_store: &mut rustls::RootCertStore, file: &Path) 
     if added == 0 {
         // Fallback for DER-encoded single certificate files.
         root_store
-            .add(rustls::pki_types::CertificateDer::from(bytes))
+            .add(CertificateDer::from(bytes))
             .with_context(|| {
                 format!(
                     "Custom CA file '{}' is neither valid PEM bundle nor DER cert",
@@ -271,5 +272,66 @@ impl rustls::client::danger::ServerCertVerifier for InsecureVerifier {
             rustls::SignatureScheme::ED25519,
             rustls::SignatureScheme::ED448,
         ]
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Self-signed P-256 CA ("CN=loadgen-test-ca"), valid until 2126.
+    const TEST_CA_PEM: &str = "\
+-----BEGIN CERTIFICATE-----\n\
+MIIBizCCATGgAwIBAgIUetp45bFsMlMtuBF29lMbYB04eNQwCgYIKoZIzj0EAwIw\n\
+GjEYMBYGA1UEAwwPbG9hZGdlbi10ZXN0LWNhMCAXDTI2MTIxMDEyNTU1NVoYDzIx\n\
+MjYxMTE2MTI1NTU1WjAaMRgwFgYDVQQDDA9sb2FkZ2VuLXRlc3QtY2EwWTATBgcq\n\
+hkjOPQIBBggqhkjOPQMBBwNCAARVE23nnLa6TOc+vAzrJrUebvztf0TfMFlgvDSK\n\
+LtF6XySd+J2kfo9jInVE7hqOK0apj6w88MRGYYs3hQ34sbOSo1MwUTAdBgNVHQ4E\n\
+FgQUfvvoLdM1RSModTubX1sqgM5H+qQwHwYDVR0jBBgwFoAUfvvoLdM1RSModTub\n\
+X1sqgM5H+qQwDwYDVR0TAQH/BAUwAwEB/zAKBggqhkjOPQQDAgNIADBFAiAxTBST\n\
+icPp0I/ZUlPzX36FEPTs2RoY5T3Un3eOs4IlXwIhANcVHqpZpCAZ6N4gdk8msKc8\n\
+xIws7QnQMxbmkfDllZjC\n\
+-----END CERTIFICATE-----\n";
+
+    fn write_temp(name: &str, data: &[u8]) -> std::path::PathBuf {
+        let path = std::env::temp_dir().join(format!("loadgen-tls-{}-{name}", std::process::id()));
+        std::fs::write(&path, data).expect("write temp file");
+        path
+    }
+
+    fn load(name: &str, data: &[u8]) -> Result<usize> {
+        let path = write_temp(name, data);
+        let mut store = rustls::RootCertStore::empty();
+        let result = load_ca_file_into_store(&mut store, &path);
+        let _ = std::fs::remove_file(&path);
+        if let Ok(n) = result {
+            assert_eq!(store.len(), n);
+        }
+        result
+    }
+
+    #[test]
+    fn ca_pem_single_and_bundle() {
+        assert_eq!(load("single.pem", TEST_CA_PEM.as_bytes()).unwrap(), 1);
+        let bundle = format!("{TEST_CA_PEM}{TEST_CA_PEM}");
+        assert_eq!(load("bundle.pem", bundle.as_bytes()).unwrap(), 2);
+    }
+
+    #[test]
+    fn ca_pem_skips_other_sections() {
+        let mixed =
+            format!("-----BEGIN PRIVATE KEY-----\nAAAA\n-----END PRIVATE KEY-----\n{TEST_CA_PEM}");
+        assert_eq!(load("mixed.pem", mixed.as_bytes()).unwrap(), 1);
+    }
+
+    #[test]
+    fn ca_der_fallback() {
+        let der = CertificateDer::from_pem_slice(TEST_CA_PEM.as_bytes()).expect("parse PEM");
+        assert_eq!(load("ca.der", der.as_ref()).unwrap(), 1);
+    }
+
+    #[test]
+    fn ca_garbage_is_an_error() {
+        assert!(load("garbage.bin", b"not a certificate").is_err());
     }
 }
