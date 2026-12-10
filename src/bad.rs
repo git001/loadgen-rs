@@ -212,8 +212,8 @@ impl BadKind {
             BadKind::Cancel => "cancel",
             BadKind::SlowRead => "slow_read",
             BadKind::SlowSend => "slow_send",
-            BadKind::Body(..) => "body",
-            BadKind::Drop(..) => "drop",
+            BadKind::Body(_mode) => "body",
+            BadKind::Drop(_mode) => "drop",
         }
     }
 
@@ -232,8 +232,8 @@ impl BadKind {
             BadKind::Cancel => "--bad-cancel",
             BadKind::SlowRead => "--bad-slow-read",
             BadKind::SlowSend => "--bad-slow-send",
-            BadKind::Body(..) => "--bad-body",
-            BadKind::Drop(..) => "--bad-drop",
+            BadKind::Body(_mode) => "--bad-body",
+            BadKind::Drop(_mode) => "--bad-drop",
         }
     }
 
@@ -241,21 +241,17 @@ impl BadKind {
     /// Faults built for HTTP/3 too.
     fn on_h3(self) -> bool {
         match self {
-            BadKind::Cancel
-            | BadKind::SlowRead
-            | BadKind::SlowSend
-            | BadKind::Body(..)
-            | BadKind::Drop(..) => true,
+            BadKind::Cancel | BadKind::SlowRead | BadKind::SlowSend => true,
+            BadKind::Body(_mode) => true,
+            BadKind::Drop(_mode) => true,
         }
     }
 
     fn implemented(self) -> bool {
         match self {
-            BadKind::Cancel
-            | BadKind::SlowRead
-            | BadKind::SlowSend
-            | BadKind::Body(..)
-            | BadKind::Drop(..) => true,
+            BadKind::Cancel | BadKind::SlowRead | BadKind::SlowSend => true,
+            BadKind::Body(_mode) => true,
+            BadKind::Drop(_mode) => true,
         }
     }
 }
@@ -380,7 +376,8 @@ impl BadAction {
     /// the body), else random below 16 KiB.
     pub fn cancel_after(&self, content_length: Option<u64>) -> u64 {
         match (self.params.cancel_after, content_length) {
-            (Some(after), _) => after,
+            (Some(after), Some(_content_length)) => after,
+            (Some(after), None) => after,
             (None, Some(0)) => 0,
             (None, Some(len)) => self.random % len,
             (None, None) => self.random % CANCEL_UNKNOWN_LEN,
@@ -492,7 +489,7 @@ impl BadArgs {
             }
         }
 
-        let any_fault = rates.iter().any(|(_, rate)| rate.is_some());
+        let any_fault = rates.iter().any(|(_kind, rate)| rate.is_some());
         if !any_fault {
             if self.seed.is_some() || self.bad_share.is_some() {
                 bail!("--seed and --bad-share need at least one --bad-<name> option");
@@ -500,7 +497,7 @@ impl BadArgs {
             return Ok(None);
         }
 
-        let sum: f64 = rates.iter().filter_map(|(_, rate)| *rate).sum();
+        let sum: f64 = rates.iter().filter_map(|(_kind, rate)| *rate).sum();
         if sum > 1.0 + 1e-9 {
             bail!("the --bad-<name> rates add up to {sum}, at most 1.0 (one fault per request)");
         }
@@ -592,7 +589,7 @@ impl BadArgs {
         .into_iter()
         .filter_map(|(kind, rate)| rate.map(|rate| (kind, rate)))
         .collect();
-        for (kind, _) in &kinds {
+        for (kind, _rate) in &kinds {
             if !kind.implemented() {
                 bail!("{} is not implemented yet", kind.option());
             }
@@ -699,7 +696,7 @@ impl BadConfig {
     pub fn slows_reads(&self, client: usize) -> bool {
         self.kinds
             .iter()
-            .any(|(kind, _)| *kind == BadKind::SlowRead)
+            .any(|(kind, _rate)| *kind == BadKind::SlowRead)
             && client_is_bad(client as u64, self.share)
     }
 
@@ -707,8 +704,8 @@ impl BadConfig {
     pub fn drop_kind(&self) -> Option<BadKind> {
         self.kinds
             .iter()
-            .map(|(kind, _)| *kind)
-            .find(|kind| matches!(kind, BadKind::Drop(..)))
+            .map(|(kind, _rate)| *kind)
+            .find(|kind| matches!(kind, BadKind::Drop(_mode)))
     }
 
     /// Empty counters for the configured faults (so they show `sent: 0`).
@@ -718,7 +715,7 @@ impl BadConfig {
             bad_share: self.share,
             ..BadSummary::default()
         };
-        for &(kind, _) in &self.kinds {
+        for &(kind, _rate) in &self.kinds {
             summary.bad.counts_mut(kind);
         }
         summary
@@ -755,8 +752,8 @@ impl LanePlan {
         let kind = self
             .cumulative
             .iter()
-            .find(|(_, upto)| u < *upto)
-            .map(|(kind, _)| *kind)?;
+            .find(|(_kind, upto)| u < *upto)
+            .map(|(kind, _upto)| *kind)?;
         Some(BadAction {
             kind,
             random: rng.next_u64(),
@@ -1287,7 +1284,9 @@ mod tests {
 
     fn draws(cfg: &BadConfig, lane_base: usize, n: usize) -> Vec<Option<BadKind>> {
         let mut plan = cfg.lane_plans(lane_base, 1, 1).remove(0);
-        (0..n).map(|_| plan.draw().map(|a| a.kind)).collect()
+        std::iter::repeat_with(|| plan.draw().map(|a| a.kind))
+            .take(n)
+            .collect()
     }
 
     #[test]

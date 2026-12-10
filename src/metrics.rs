@@ -134,9 +134,10 @@ impl WorkerMetrics {
     pub fn record_connect(&mut self, connect_us: u64, remote_addr: Option<SocketAddr>) {
         record_clamped(&mut self.connect_hist, connect_us, &mut self.hist_clamped);
         if let Some(addr) = remote_addr {
-            match addr {
-                SocketAddr::V4(_) => self.connect_v4_count += 1,
-                SocketAddr::V6(_) => self.connect_v6_count += 1,
+            if addr.is_ipv4() {
+                self.connect_v4_count += 1;
+            } else {
+                self.connect_v6_count += 1;
             }
             *self
                 .connect_addr_counts
@@ -657,11 +658,10 @@ pub fn merge_distributed_reports(reports: Vec<RunReport>) -> Result<RunReport, S
         clients += r.clients;
         threads += r.threads;
         requests_target += r.requests_target;
-        rps_target = match (rps_target, r.rps_target) {
-            (Some(sum), Some(target)) => Some(sum + target),
-            // a worker without a target: no aggregate target
-            (Some(_), None) | (None, Some(_)) | (None, None) => None,
-        };
+        // a worker without a target: no aggregate target
+        rps_target = rps_target
+            .zip(r.rps_target)
+            .map(|(sum, target)| sum + target);
     }
 
     let settings = ReportSettings {

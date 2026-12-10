@@ -207,7 +207,11 @@ fn make_c_string_ptr(value: String) -> *mut c_char {
     let sanitized = value.replace('\0', "\\0");
     match CString::new(sanitized) {
         Ok(s) => s.into_raw(),
-        Err(_) => ptr::null_mut(),
+        // cannot happen: every NUL was replaced above
+        Err(e) => {
+            eprintln!("loadgen-ffi: CString with NUL after sanitizing: {e}");
+            ptr::null_mut()
+        }
     }
 }
 
@@ -432,7 +436,9 @@ fn map_http_version(version: Version) -> String {
         Version::HTTP_11 => "http/1.1".to_string(),
         Version::HTTP_2 => "h2".to_string(),
         Version::HTTP_3 => "h3".to_string(),
-        _ => format!("{version:?}"),
+        // http::Version is a struct with constants, not an enum: the
+        // compiler demands this arm for versions added later
+        unlisted => format!("{unlisted:?}"),
     }
 }
 

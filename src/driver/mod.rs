@@ -194,6 +194,161 @@ fn tls_or_http_by_text(e: std::io::Error) -> RequestError {
     }
 }
 
+/// `--request-timeout` ran out. A plain function (no captured state, cold)
+/// for the normal request paths: `timed_out("Request")` there builds its
+/// closure on every request and cost H1 some 2-4 % rps.
+#[cold]
+pub(crate) fn request_timed_out(elapsed: tokio::time::error::Elapsed) -> RequestError {
+    RequestError::timeout(format!("Request timed out ({elapsed})"))
+}
+
+/// `tokio::time::timeout` ran out: a timeout error naming `what`.
+/// (`Elapsed` carries no more than "deadline has elapsed".)
+pub(crate) fn timed_out(
+    what: &'static str,
+) -> impl FnOnce(tokio::time::error::Elapsed) -> RequestError {
+    move |elapsed| RequestError::timeout(format!("{what} timed out ({elapsed})"))
+}
+
+/// The addresses of the URL's host (DNS), only IPv4 or IPv6 if asked, and
+/// the host name (for SNI). `default_port` when the URL has none.
+pub(crate) fn resolve_server(
+    url: &http::Uri,
+    ip_version: Option<IpVersion>,
+    default_port: u16,
+) -> Result<(Vec<SocketAddr>, String), RequestError> {
+    use std::net::ToSocketAddrs;
+    let host = url
+        .host()
+        .ok_or_else(|| RequestError::connect("URL has no host"))?;
+    let port = url.port_u16().unwrap_or(default_port);
+
+    let mut addrs = format!("{host}:{port}")
+        .to_socket_addrs()
+        .map_err(|e| RequestError::connect(format!("DNS resolution failed: {e}")))?
+        .collect::<Vec<_>>();
+    if let Some(version) = ip_version {
+        addrs.retain(|addr| match version {
+            IpVersion::V4 => addr.is_ipv4(),
+            IpVersion::V6 => addr.is_ipv6(),
+        });
+    }
+    if addrs.is_empty() {
+        let detail = match ip_version {
+            Some(IpVersion::V4) => "DNS resolution returned no IPv4 addresses",
+            Some(IpVersion::V6) => "DNS resolution returned no IPv6 addresses",
+            None => "DNS resolution returned no addresses",
+        };
+        return Err(RequestError::connect(detail));
+    }
+    Ok((addrs, host.to_string()))
+}
+
+/// 443 for https, 80 otherwise (H1/H2 URLs; the scheme is checked at start).
+pub(crate) fn default_port(url: &http::Uri) -> u16 {
+    if is_https(url) { 443 } else { 80 }
+}
+
+pub(crate) fn is_https(url: &http::Uri) -> bool {
+    url.scheme_str()
+        .is_some_and(|s| s.eq_ignore_ascii_case("https"))
+}
+
+/// The wildcard address of `server_addr`'s family, any port (`0.0.0.0:0`
+/// or `[::]:0`): where a client socket binds (TCP for H1/H2, UDP for H3).
+pub(crate) fn any_local_addr(server_addr: SocketAddr) -> SocketAddr {
+    if server_addr.is_ipv4() {
+        SocketAddr::from((std::net::Ipv4Addr::UNSPECIFIED, 0))
+    } else {
+        SocketAddr::from((std::net::Ipv6Addr::UNSPECIFIED, 0))
+    }
+}
+
+/// TCP connect to the first of `server_addrs` that answers (H1, H2).
+/// `recv_buffer`: SO_RCVBUF, set before connect so the window the server
+/// sees is small too (`--bad-slow-read` clients on H1).
+pub(crate) async fn connect_tcp_with_fallback(
+    server_addrs: &[SocketAddr],
+    connect_timeout: Duration,
+    recv_buffer: Option<u32>,
+) -> Result<(TcpStream, SocketAddr), RequestError> {
+    let mut last_error: Option<RequestError> = None;
+
+    for &server_addr in server_addrs {
+        let socket = if server_addr.is_ipv4() {
+            tokio::net::TcpSocket::new_v4()
+        } else {
+            tokio::net::TcpSocket::new_v6()
+        }
+        .map_err(classify_io_error)?;
+        let local_bind_addr = any_local_addr(server_addr);
+
+        if let Some(size) = recv_buffer {
+            socket
+                .set_recv_buffer_size(size)
+                .map_err(classify_io_error)?;
+        }
+
+        if let Err(e) = socket.bind(local_bind_addr) {
+            last_error = Some(classify_io_error(e));
+            continue;
+        }
+
+        match tokio::time::timeout(connect_timeout, socket.connect(server_addr)).await {
+            Ok(Ok(tcp)) => return Ok((tcp, server_addr)),
+            Ok(Err(e)) => last_error = Some(classify_io_error(e)),
+            Err(elapsed) => {
+                last_error = Some(RequestError::timeout(format!(
+                    "TCP connect to {server_addr} timed out ({elapsed})"
+                )))
+            }
+        }
+    }
+
+    Err(last_error.unwrap_or_else(|| RequestError::connect("No resolved addresses to connect")))
+}
+
+/// TLS handshake on `tcp` (H1, H2), within `connect_timeout`.
+pub(crate) async fn tls_handshake(
+    tls_config: &std::sync::Arc<rustls::ClientConfig>,
+    server_name: &str,
+    tcp: TcpStream,
+    connect_timeout: Duration,
+) -> Result<(tokio_rustls::client::TlsStream<TcpStream>, TlsInfo), RequestError> {
+    let connector = tokio_rustls::TlsConnector::from(tls_config.clone());
+    let server_name = rustls::pki_types::ServerName::try_from(server_name.to_string())
+        .map_err(|e| RequestError::tls(format!("Invalid TLS server name: {e}")))?;
+    let tls_stream = tokio::time::timeout(connect_timeout, connector.connect(server_name, tcp))
+        .await
+        .map_err(timed_out("TLS handshake"))?
+        .map_err(|e| RequestError::tls(format!("TLS handshake failed: {e}")))?;
+    let info = tls_info_from_rustls_conn(tls_stream.get_ref().1);
+    Ok((tls_stream, info))
+}
+
+/// The `content-length` of a response, if valid (H2, H3 fault paths).
+pub(crate) fn content_length<T>(response: &http::Response<T>) -> Option<u64> {
+    response
+        .headers()
+        .get(http::header::CONTENT_LENGTH)
+        .and_then(|v| v.to_str().ok())
+        .and_then(|v| v.trim().parse::<u64>().ok())
+}
+
+/// Method, path and header bytes of a request: the part of the
+/// `bytes_out` estimate H2 and H3 share (they add their own framing).
+pub(crate) fn request_fields_size(config: &RequestConfig) -> u64 {
+    let mut size = config.method.as_str().len() as u64;
+    size += config
+        .url
+        .path_and_query()
+        .map_or(1, |pq| pq.as_str().len()) as u64;
+    for (name, value) in &config.headers {
+        size += (name.as_str().len() + value.as_bytes().len() + 2) as u64;
+    }
+    size
+}
+
 /// `--bad-drop-mode reset`: closing the socket then sends RST, not FIN.
 pub fn set_linger_zero(tcp: &TcpStream) {
     linger_zero(socket2::SockRef::from(tcp));
@@ -300,10 +455,21 @@ pub fn maybe_enable_tcp_quickack(stream: &TcpStream, enabled: bool) {
 }
 
 fn format_rustls_protocol(version: rustls::ProtocolVersion) -> String {
+    use rustls::ProtocolVersion;
     match version {
-        rustls::ProtocolVersion::TLSv1_3 => "TLSv1.3".to_string(),
-        rustls::ProtocolVersion::TLSv1_2 => "TLSv1.2".to_string(),
-        _ => format!("{version:?}"),
+        ProtocolVersion::TLSv1_3 => "TLSv1.3".to_string(),
+        ProtocolVersion::TLSv1_2 => "TLSv1.2".to_string(),
+        // rustls negotiates only TLS 1.2/1.3; for completeness
+        ProtocolVersion::TLSv1_1 => "TLSv1.1".to_string(),
+        ProtocolVersion::TLSv1_0 => "TLSv1.0".to_string(),
+        ProtocolVersion::SSLv3 => "SSLv3".to_string(),
+        ProtocolVersion::SSLv2 => "SSLv2".to_string(),
+        ProtocolVersion::DTLSv1_0 => "DTLSv1.0".to_string(),
+        ProtocolVersion::DTLSv1_2 => "DTLSv1.2".to_string(),
+        ProtocolVersion::DTLSv1_3 => "DTLSv1.3".to_string(),
+        ProtocolVersion::Unknown(code) => format!("Unknown(0x{code:04x})"),
+        // ProtocolVersion is #[non_exhaustive]: the compiler demands this arm
+        unlisted => format!("{unlisted:?}"),
     }
 }
 
@@ -338,7 +504,7 @@ impl Connection {
             Connection::H2(c) => Some(Connection::H2(c.clone())),
             Connection::H3(c) => c.clone_stream_handle().map(Connection::H3),
             // H1: one request per connection, no streams to share
-            Connection::H1Raw(_) => None,
+            Connection::H1Raw(_h1) => None,
         }
     }
 
@@ -382,7 +548,7 @@ impl Connection {
     /// the other requests on it fail with it (counted as `collateral`).
     pub fn dropped_by_fault(&self) -> bool {
         match self {
-            Connection::H1Raw(_) => false,
+            Connection::H1Raw(_h1) => false,
             Connection::H2(c) => c.dropped_by_fault(),
             Connection::H3(c) => c.dropped_by_fault(),
         }
@@ -396,31 +562,11 @@ impl Connection {
         config: &RequestConfig,
         fault: Option<BadAction>,
     ) -> Result<Exchange, RequestError> {
-        // a request sent wrongly (body) or slowly goes its own way (boxed
-        // dyn future), so that the normal request futures keep their size
+        // a request sent wrongly (body), slowly or dropped goes its own way
+        // (boxed dyn future), so that the normal request futures keep their size
         if let Some(fault) = fault
-            && matches!(
-                fault.kind,
-                BadKind::Body(..) | BadKind::SlowSend | BadKind::Drop(..)
-            )
+            && let Some(send_future) = self.send_fault_boxed(config, fault)
         {
-            let send_future: Pin<Box<dyn Future<Output = _> + '_>> = match (self, fault.kind) {
-                (Connection::H1Raw(c), BadKind::Body(mode)) => {
-                    Box::pin(c.send_body_fault(config, mode))
-                }
-                (Connection::H1Raw(c), BadKind::Drop(mode)) => {
-                    Box::pin(c.send_drop(config, fault.drop_point(), mode))
-                }
-                (Connection::H1Raw(c), _) => Box::pin(c.send_slow_send(config, fault)),
-                (Connection::H2(c), BadKind::Body(mode)) => {
-                    Box::pin(c.send_body_fault(config, mode))
-                }
-                (Connection::H2(c), BadKind::Drop(mode)) => {
-                    Box::pin(c.send_drop(config, fault.drop_point(), mode))
-                }
-                (Connection::H2(c), _) => Box::pin(c.send_slow_send(config, fault)),
-                (Connection::H3(c), _) => Box::pin(c.send_fault(config, fault)),
-            };
             return send_future.await.map(Exchange::Fault);
         }
         match self {
@@ -438,6 +584,36 @@ impl Connection {
             },
         }
     }
+
+    /// The boxed future of a fault that sends the request its own way
+    /// (`body`, `slow-send`, `drop`); `None` for faults that act on the
+    /// response (`cancel`, `slow-read`, hooks of the normal path; on HTTP/3
+    /// `send_request` boxes those itself).
+    #[allow(clippy::type_complexity)]
+    fn send_fault_boxed<'a>(
+        &'a mut self,
+        config: &'a RequestConfig,
+        fault: BadAction,
+    ) -> Option<Pin<Box<dyn Future<Output = Result<BadOutcome, RequestError>> + 'a>>> {
+        Some(match (self, fault.kind) {
+            (Connection::H1Raw(c), BadKind::Body(mode)) => {
+                Box::pin(c.send_body_fault(config, mode))
+            }
+            (Connection::H1Raw(c), BadKind::Drop(mode)) => {
+                Box::pin(c.send_drop(config, fault.drop_point(), mode))
+            }
+            (Connection::H1Raw(c), BadKind::SlowSend) => Box::pin(c.send_slow_send(config, fault)),
+            (Connection::H2(c), BadKind::Body(mode)) => Box::pin(c.send_body_fault(config, mode)),
+            (Connection::H2(c), BadKind::Drop(mode)) => {
+                Box::pin(c.send_drop(config, fault.drop_point(), mode))
+            }
+            (Connection::H2(c), BadKind::SlowSend) => Box::pin(c.send_slow_send(config, fault)),
+            (Connection::H3(c), BadKind::Body(_body_mode)) => Box::pin(c.send_fault(config, fault)),
+            (Connection::H3(c), BadKind::Drop(_drop_mode)) => Box::pin(c.send_fault(config, fault)),
+            (Connection::H3(c), BadKind::SlowSend) => Box::pin(c.send_fault(config, fault)),
+            (_connection, BadKind::Cancel | BadKind::SlowRead) => return None,
+        })
+    }
 }
 
 /// Factory that creates connections for a given protocol.
@@ -450,8 +626,8 @@ pub enum ConnectionFactory {
 impl ConnectionFactory {
     pub fn supports_multiplexed_lanes(&self) -> bool {
         match self {
-            ConnectionFactory::H1Raw(_) => false,
-            ConnectionFactory::H2(_) => true,
+            ConnectionFactory::H1Raw(_h1) => false,
+            ConnectionFactory::H2(_h2) => true,
             ConnectionFactory::H3(f) => f.supports_multiplexed_lanes(),
         }
     }
@@ -466,13 +642,12 @@ impl ConnectionFactory {
             ConnectionFactory::H1Raw(f) if f.uses_tls() => {
                 &[BeforeHead, InHead, AfterHead, InResponse, InHandshake]
             }
-            ConnectionFactory::H1Raw(_) => &[BeforeHead, InHead, AfterHead, InResponse],
+            ConnectionFactory::H1Raw(_h1) => &[BeforeHead, InHead, AfterHead, InResponse],
             ConnectionFactory::H2(f) if f.uses_tls() => {
                 &[BeforeHead, AfterHead, InResponse, InHandshake]
             }
-            ConnectionFactory::H2(_) | ConnectionFactory::H3(_) => {
-                &[BeforeHead, AfterHead, InResponse]
-            }
+            ConnectionFactory::H2(_h2) => &[BeforeHead, AfterHead, InResponse],
+            ConnectionFactory::H3(_h3) => &[BeforeHead, AfterHead, InResponse],
         }
     }
 
@@ -487,7 +662,7 @@ impl ConnectionFactory {
         let (tcp, tls_config, server_name) = match self {
             ConnectionFactory::H1Raw(f) => f.connect_tcp_for_drop(options).await?,
             ConnectionFactory::H2(f) => f.connect_tcp_for_drop(options).await?,
-            ConnectionFactory::H3(_) => {
+            ConnectionFactory::H3(_h3) => {
                 return Err(fault_not_built(BadKind::Drop(mode)));
             }
         };

@@ -1,13 +1,11 @@
 use std::future::Future;
-use std::net::{SocketAddr, ToSocketAddrs};
+use std::net::SocketAddr;
 use std::pin::Pin;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
-use rustls::pki_types::ServerName;
-use tokio::net::{TcpSocket, TcpStream};
-use tokio_rustls::TlsConnector;
+use tokio::net::TcpStream;
 
 use crate::bad::{
     BadAction, BadKind, BadOutcome, BodyMode, DropMode, DropPoint, SlowReadMode, SlowSendMode,
@@ -15,8 +13,10 @@ use crate::bad::{
 
 use super::{
     BODY_LONG_EXTRA, ConnectOptions, Exchange, IpVersion, RawSocket, RequestConfig, RequestError,
-    RequestResult, Retry, SLOW_READ_STREAM_WINDOW, TlsInfo, classify_io_error, fault_not_built,
-    maybe_enable_tcp_quickack, raw_socket, set_linger_zero_raw, tls_info_from_rustls_conn,
+    RequestResult, Retry, SLOW_READ_STREAM_WINDOW, TlsInfo, connect_tcp_with_fallback,
+    content_length, default_port, fault_not_built, is_https, maybe_enable_tcp_quickack, raw_socket,
+    request_fields_size, request_timed_out, resolve_server, set_linger_zero_raw, timed_out,
+    tls_handshake,
 };
 
 trait IoStream: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send {}
@@ -227,7 +227,7 @@ impl H2Connection {
 
         tokio::time::timeout(config.request_timeout, fut)
             .await
-            .map_err(|_| RequestError::timeout("Request timed out"))?
+            .map_err(request_timed_out)?
     }
 }
 
@@ -295,7 +295,7 @@ impl H2Connection {
 
         tokio::time::timeout(config.request_timeout, fut)
             .await
-            .map_err(|_| RequestError::timeout("Request timed out"))?
+            .map_err(request_timed_out)?
     }
 }
 
@@ -356,7 +356,10 @@ impl H2Connection {
                             break;
                         }
                     }
-                    Err(..) => break,
+                    Err(e) => {
+                        tracing::debug!("response body after a slow send ended: {e}");
+                        break;
+                    }
                 }
             }
             Ok(BadOutcome::Answered(status))
@@ -364,7 +367,7 @@ impl H2Connection {
 
         tokio::time::timeout(config.request_timeout, fut)
             .await
-            .map_err(|_| RequestError::timeout("Request timed out"))?
+            .map_err(request_timed_out)?
     }
 }
 
@@ -426,19 +429,10 @@ impl H2Connection {
 
         let result = tokio::time::timeout(config.request_timeout, fut)
             .await
-            .map_err(|_| RequestError::timeout("Request timed out"));
+            .map_err(request_timed_out);
         self.drop_handle.drop_connection(mode);
         result?
     }
-}
-
-/// The `content-length` of a response, if valid.
-fn content_length<T>(response: &http::Response<T>) -> Option<u64> {
-    response
-        .headers()
-        .get(http::header::CONTENT_LENGTH)
-        .and_then(|v| v.to_str().ok())
-        .and_then(|v| v.trim().parse::<u64>().ok())
 }
 
 /// A slow read the server ended (reset, GOAWAY, closed connection).
@@ -465,46 +459,15 @@ impl H2Factory {
         tcp_quickack: bool,
         ip_version: Option<IpVersion>,
     ) -> Result<Self, RequestError> {
-        let host = url
-            .host()
-            .ok_or_else(|| RequestError::connect("URL has no host"))?;
-        let scheme = url.scheme_str().unwrap_or("https");
-        let port = url
-            .port_u16()
-            .unwrap_or(if scheme.eq_ignore_ascii_case("https") {
-                443
-            } else {
-                80
-            });
-
-        let mut addrs = format!("{host}:{port}")
-            .to_socket_addrs()
-            .map_err(|e| RequestError::connect(format!("DNS resolution failed: {e}")))?
-            .collect::<Vec<_>>();
-        if let Some(version) = ip_version {
-            addrs.retain(|addr| {
-                matches!(
-                    (version, addr),
-                    (IpVersion::V4, SocketAddr::V4(_)) | (IpVersion::V6, SocketAddr::V6(_))
-                )
-            });
-        }
-        if addrs.is_empty() {
-            let detail = match ip_version {
-                Some(IpVersion::V4) => "DNS resolution returned no IPv4 addresses",
-                Some(IpVersion::V6) => "DNS resolution returned no IPv6 addresses",
-                None => "DNS resolution returned no addresses",
-            };
-            return Err(RequestError::connect(detail));
-        }
+        let (addrs, host) = resolve_server(url, ip_version, default_port(url))?;
 
         Ok(Self {
             tls_config,
             server_addrs: addrs,
-            server_name: host.to_string(),
+            server_name: host,
             connect_timeout,
             tcp_quickack,
-            use_tls: scheme.eq_ignore_ascii_case("https"),
+            use_tls: is_https(url),
         })
     }
 
@@ -518,13 +481,15 @@ impl H2Factory {
         &self,
         _options: ConnectOptions,
     ) -> Result<(TcpStream, Arc<rustls::ClientConfig>, String), RequestError> {
-        let (tcp, _) = connect_tcp_with_fallback(&self.server_addrs, self.connect_timeout).await?;
+        let (tcp, _remote_addr) =
+            connect_tcp_with_fallback(&self.server_addrs, self.connect_timeout, None).await?;
         Ok((tcp, self.tls_config.clone(), self.server_name.clone()))
     }
 
     pub async fn connect(&self, options: ConnectOptions) -> Result<H2Connection, RequestError> {
+        // H2 slow readers get a small stream window instead of SO_RCVBUF
         let (tcp, remote_addr) =
-            connect_tcp_with_fallback(&self.server_addrs, self.connect_timeout).await?;
+            connect_tcp_with_fallback(&self.server_addrs, self.connect_timeout, None).await?;
         if let Err(e) = tcp.set_nodelay(true) {
             // without TCP_NODELAY, Nagle delays small writes: latencies skew
             tracing::warn!("Failed to set TCP_NODELAY: {e}");
@@ -533,15 +498,13 @@ impl H2Factory {
 
         let raw_socket = raw_socket(&tcp);
         let (io, tls_info): (BoxIo, TlsInfo) = if self.use_tls {
-            let connector = TlsConnector::from(self.tls_config.clone());
-            let server_name = ServerName::try_from(self.server_name.clone())
-                .map_err(|e| RequestError::tls(format!("Invalid TLS server name: {e}")))?;
-            let tls_stream =
-                tokio::time::timeout(self.connect_timeout, connector.connect(server_name, tcp))
-                    .await
-                    .map_err(|_| RequestError::timeout("TLS handshake timed out"))?
-                    .map_err(|e| RequestError::tls(format!("TLS handshake failed: {e}")))?;
-            let info = tls_info_from_rustls_conn(tls_stream.get_ref().1);
+            let (tls_stream, info) = tls_handshake(
+                &self.tls_config,
+                &self.server_name,
+                tcp,
+                self.connect_timeout,
+            )
+            .await?;
             (Box::new(tls_stream), info)
         } else {
             (Box::new(tcp), TlsInfo::default())
@@ -563,7 +526,7 @@ impl H2Factory {
         let (sender, connection) =
             tokio::time::timeout(self.connect_timeout, builder.handshake(io))
                 .await
-                .map_err(|_| RequestError::timeout("H2 handshake timed out"))?
+                .map_err(timed_out("H2 handshake"))?
                 .map_err(classify_h2_error)?;
 
         let task = tokio::spawn(async move {
@@ -591,57 +554,10 @@ impl H2Factory {
     }
 }
 
-async fn connect_tcp_with_fallback(
-    server_addrs: &[SocketAddr],
-    connect_timeout: Duration,
-) -> Result<(TcpStream, SocketAddr), RequestError> {
-    let mut last_error: Option<RequestError> = None;
-
-    for &server_addr in server_addrs {
-        let socket = match server_addr {
-            SocketAddr::V4(_) => TcpSocket::new_v4(),
-            SocketAddr::V6(_) => TcpSocket::new_v6(),
-        }
-        .map_err(classify_io_error)?;
-
-        let local_bind_addr = match server_addr {
-            SocketAddr::V4(_) => SocketAddr::from(([0, 0, 0, 0], 0)),
-            SocketAddr::V6(_) => SocketAddr::from(([0u16; 8], 0)),
-        };
-
-        if let Err(e) = socket.bind(local_bind_addr) {
-            last_error = Some(classify_io_error(e));
-            continue;
-        }
-
-        match tokio::time::timeout(connect_timeout, socket.connect(server_addr)).await {
-            Ok(Ok(tcp)) => return Ok((tcp, server_addr)),
-            Ok(Err(e)) => last_error = Some(classify_io_error(e)),
-            Err(_) => {
-                last_error = Some(RequestError::timeout(format!(
-                    "TCP connect to {server_addr} timed out"
-                )))
-            }
-        }
-    }
-
-    Err(last_error.unwrap_or_else(|| RequestError::connect("No resolved addresses to connect")))
-}
-
 fn estimate_h2_request_size(config: &RequestConfig) -> u64 {
-    let mut size = 9u64; // HEADERS frame overhead
-    size += config.method.as_str().len() as u64;
-    size += config
-        .url
-        .path_and_query()
-        .map_or(1, |pq| pq.as_str().len()) as u64;
-    for (name, value) in &config.headers {
-        size += (name.as_str().len() + value.as_bytes().len() + 2) as u64;
-    }
-    if let Some(ref body) = config.body {
-        size += 9 + body.len() as u64; // DATA frame overhead + body
-    }
-    size
+    // HEADERS frame header, then DATA frame header + body
+    let body = config.body.as_ref().map_or(0, |body| 9 + body.len() as u64);
+    9 + request_fields_size(config) + body
 }
 
 /// The stream could not be opened (e.g. the connection got a GOAWAY or is
@@ -679,10 +595,19 @@ fn retry_for_h2_error(
     remote: bool,
     reason: Option<h2::Reason>,
 ) -> Retry {
-    match (go_away, reset, remote, reason) {
-        (true, _, true, Some(h2::Reason::NO_ERROR)) => Retry::NewConnection,
-        (_, true, true, Some(h2::Reason::REFUSED_STREAM)) => Retry::NewConnection,
-        _ => Retry::No,
+    // our own GOAWAY/RST_STREAM or one without a code: not sent again
+    if !remote {
+        return Retry::No;
+    }
+    let Some(reason) = reason else {
+        return Retry::No;
+    };
+    let graceful_go_away = go_away && reason == h2::Reason::NO_ERROR;
+    let refused = reset && reason == h2::Reason::REFUSED_STREAM;
+    if graceful_go_away || refused {
+        Retry::NewConnection
+    } else {
+        Retry::No
     }
 }
 

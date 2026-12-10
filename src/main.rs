@@ -12,11 +12,18 @@ static GLOBAL: mimalloc::MiMalloc = mimalloc::MiMalloc;
 fn main() -> Result<()> {
     let cli = Cli::parse();
 
+    let filter = match tracing_subscriber::EnvFilter::try_from_default_env() {
+        Ok(filter) => filter,
+        Err(e) => {
+            // unset RUST_LOG is the normal case; a wrong one is worth a word
+            if std::env::var_os("RUST_LOG").is_some() {
+                eprintln!("Ignoring RUST_LOG ({e}); using \"warn\"");
+            }
+            tracing_subscriber::EnvFilter::new("warn")
+        }
+    };
     tracing_subscriber::fmt()
-        .with_env_filter(
-            tracing_subscriber::EnvFilter::try_from_default_env()
-                .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("warn")),
-        )
+        .with_env_filter(filter)
         .with_target(false)
         .init();
 

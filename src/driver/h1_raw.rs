@@ -1,19 +1,18 @@
 use std::future::Future;
-use std::net::{SocketAddr, ToSocketAddrs};
+use std::net::SocketAddr;
 use std::pin::Pin;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use rustls::pki_types::ServerName;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
-use tokio::net::{TcpSocket, TcpStream};
-use tokio_rustls::TlsConnector;
+use tokio::net::TcpStream;
 use tokio_rustls::client::TlsStream;
 
 use super::{
     BODY_LONG_H1_EXCESS, ConnectOptions, Exchange, IpVersion, RequestConfig, RequestError,
-    RequestResult, Retry, SLOW_READ_TCP_RCVBUF, TlsInfo, classify_io_error, fault_not_built,
-    maybe_enable_tcp_quickack, set_linger_zero, tls_info_from_rustls_conn,
+    RequestResult, Retry, SLOW_READ_TCP_RCVBUF, TlsInfo, classify_io_error,
+    connect_tcp_with_fallback, default_port, fault_not_built, is_https, maybe_enable_tcp_quickack,
+    request_timed_out, resolve_server, set_linger_zero, tls_handshake,
 };
 use crate::bad::{
     BadAction, BadKind, BadOutcome, BodyMode, DropMode, DropPoint, SlowReadMode, SlowSend,
@@ -200,7 +199,7 @@ impl H1RawConnection {
 
         let result = tokio::time::timeout(request_timeout, fut)
             .await
-            .map_err(|_| RequestError::timeout("Request timed out"))?;
+            .map_err(request_timed_out)?;
         self.finish(result, waited, config)
     }
 
@@ -266,9 +265,22 @@ impl H1RawConnection {
                 } else if let Some(len) = head.content_length {
                     self.skip_body_bytes(len).await
                 } else if head.chunked {
-                    self.read_chunked_upto(u64::MAX).await.map(|_| false)
+                    match self.read_chunked_upto(u64::MAX).await {
+                        // the last chunk came: the whole body (a close
+                        // before it is an error)
+                        Ok(true) => Ok(false),
+                        // u64::MAX bytes without the last chunk: not reachable
+                        Ok(false) => Ok(false),
+                        Err(e) => Err(e),
+                    }
                 } else {
-                    self.skip_body_bytes(u64::MAX).await.map(|_| false)
+                    match self.skip_body_bytes(u64::MAX).await {
+                        // a body without length ends with EOF: the whole body
+                        Ok(true) => Ok(false),
+                        // u64::MAX bytes without EOF: not reachable
+                        Ok(false) => Ok(false),
+                        Err(e) => Err(e),
+                    }
                 };
                 match read {
                     // all of the body came
@@ -369,7 +381,7 @@ impl H1RawConnection {
 
         let result = tokio::time::timeout(config.request_timeout, fut)
             .await
-            .map_err(|_| RequestError::timeout("Request timed out"));
+            .map_err(request_timed_out);
         // the connection's state is unclear after a wrong body
         self.close();
         result?
@@ -413,7 +425,7 @@ impl H1RawConnection {
             }
             if point == DropPoint::InResponse {
                 match self.read_response_head::<true>(start).await {
-                    Ok(..) => {}
+                    Ok(_head) => {}
                     Err(e) if matches!(e.class, ErrorClass::Connect) => {
                         return Ok(BadOutcome::EndedByServer);
                     }
@@ -425,7 +437,7 @@ impl H1RawConnection {
 
         let result = tokio::time::timeout(config.request_timeout, fut)
             .await
-            .map_err(|_| RequestError::timeout("Request timed out"));
+            .map_err(request_timed_out);
         if mode == DropMode::Reset {
             match self.stream.as_ref() {
                 Some(IoStream::Plain(s)) => set_linger_zero(s),
@@ -484,7 +496,7 @@ impl H1RawConnection {
 
         let result = tokio::time::timeout(config.request_timeout, fut)
             .await
-            .map_err(|_| RequestError::timeout("Request timed out"));
+            .map_err(request_timed_out);
         // the response body is not read: the connection is not reused
         self.close();
         result?
@@ -914,38 +926,8 @@ impl H1RawFactory {
         tcp_quickack: bool,
         ip_version: Option<IpVersion>,
     ) -> Result<Self, RequestError> {
-        let host = url
-            .host()
-            .ok_or_else(|| RequestError::connect("URL has no host"))?;
-        let scheme = url.scheme_str().unwrap_or("http");
-        let port = url
-            .port_u16()
-            .unwrap_or(if scheme.eq_ignore_ascii_case("https") {
-                443
-            } else {
-                80
-            });
-
-        let mut addrs = format!("{host}:{port}")
-            .to_socket_addrs()
-            .map_err(|e| RequestError::connect(format!("DNS resolution failed: {e}")))?
-            .collect::<Vec<_>>();
-        if let Some(version) = ip_version {
-            addrs.retain(|addr| {
-                matches!(
-                    (version, addr),
-                    (IpVersion::V4, SocketAddr::V4(_)) | (IpVersion::V6, SocketAddr::V6(_))
-                )
-            });
-        }
-        if addrs.is_empty() {
-            let detail = match ip_version {
-                Some(IpVersion::V4) => "DNS resolution returned no IPv4 addresses",
-                Some(IpVersion::V6) => "DNS resolution returned no IPv6 addresses",
-                None => "DNS resolution returned no addresses",
-            };
-            return Err(RequestError::connect(detail));
-        }
+        let (addrs, host) = resolve_server(url, ip_version, default_port(url))?;
+        let port = url.port_u16().unwrap_or(default_port(url));
 
         let authority = url
             .authority()
@@ -959,12 +941,12 @@ impl H1RawFactory {
         Ok(Self {
             tls_config,
             server_addrs: addrs,
-            server_name: host.to_string(),
+            server_name: host,
             authority,
             path_query,
             connect_timeout,
             tcp_quickack,
-            use_tls: scheme.eq_ignore_ascii_case("https"),
+            use_tls: is_https(url),
         })
     }
 
@@ -981,7 +963,7 @@ impl H1RawFactory {
         let recv_buffer = options
             .small_receive_buffers
             .then_some(SLOW_READ_TCP_RCVBUF);
-        let (tcp, _) =
+        let (tcp, _remote_addr) =
             connect_tcp_with_fallback(&self.server_addrs, self.connect_timeout, recv_buffer)
                 .await?;
         Ok((tcp, self.tls_config.clone(), self.server_name.clone()))
@@ -1001,15 +983,13 @@ impl H1RawFactory {
         maybe_enable_tcp_quickack(&tcp, self.tcp_quickack);
 
         let (stream, tls_info) = if self.use_tls {
-            let connector = TlsConnector::from(self.tls_config.clone());
-            let server_name = ServerName::try_from(self.server_name.clone())
-                .map_err(|e| RequestError::tls(format!("Invalid TLS server name: {e}")))?;
-            let tls_stream =
-                tokio::time::timeout(self.connect_timeout, connector.connect(server_name, tcp))
-                    .await
-                    .map_err(|_| RequestError::timeout("TLS handshake timed out"))?
-                    .map_err(|e| RequestError::tls(format!("TLS handshake failed: {e}")))?;
-            let info = tls_info_from_rustls_conn(tls_stream.get_ref().1);
+            let (tls_stream, info) = tls_handshake(
+                &self.tls_config,
+                &self.server_name,
+                tcp,
+                self.connect_timeout,
+            )
+            .await?;
             (IoStream::Tls(Box::new(tls_stream)), info)
         } else {
             (IoStream::Plain(tcp), TlsInfo::default())
@@ -1030,51 +1010,6 @@ impl H1RawFactory {
             response_seen: false,
         })
     }
-}
-
-async fn connect_tcp_with_fallback(
-    server_addrs: &[SocketAddr],
-    connect_timeout: Duration,
-    recv_buffer: Option<u32>,
-) -> Result<(TcpStream, SocketAddr), RequestError> {
-    let mut last_error: Option<RequestError> = None;
-
-    for &server_addr in server_addrs {
-        let socket = match server_addr {
-            SocketAddr::V4(_) => TcpSocket::new_v4(),
-            SocketAddr::V6(_) => TcpSocket::new_v6(),
-        }
-        .map_err(classify_io_error)?;
-
-        let local_bind_addr = match server_addr {
-            SocketAddr::V4(_) => SocketAddr::from(([0, 0, 0, 0], 0)),
-            SocketAddr::V6(_) => SocketAddr::from(([0u16; 8], 0)),
-        };
-
-        // before connect, so the window the server sees is small too
-        if let Some(size) = recv_buffer {
-            socket
-                .set_recv_buffer_size(size)
-                .map_err(classify_io_error)?;
-        }
-
-        if let Err(e) = socket.bind(local_bind_addr) {
-            last_error = Some(classify_io_error(e));
-            continue;
-        }
-
-        match tokio::time::timeout(connect_timeout, socket.connect(server_addr)).await {
-            Ok(Ok(tcp)) => return Ok((tcp, server_addr)),
-            Ok(Err(e)) => last_error = Some(classify_io_error(e)),
-            Err(_) => {
-                last_error = Some(RequestError::timeout(format!(
-                    "TCP connect to {server_addr} timed out"
-                )))
-            }
-        }
-    }
-
-    Err(last_error.unwrap_or_else(|| RequestError::connect("No resolved addresses to connect")))
 }
 
 fn build_request_head(config: &RequestConfig, authority: &str, path_query: &str) -> Vec<u8> {

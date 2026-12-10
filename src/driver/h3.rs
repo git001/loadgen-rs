@@ -1,4 +1,4 @@
-use std::net::{SocketAddr, ToSocketAddrs};
+use std::net::SocketAddr;
 use std::path::Path;
 use std::pin::Pin;
 use std::sync::Arc;
@@ -16,7 +16,8 @@ use crate::tls;
 
 use super::{
     BODY_LONG_EXTRA, ConnectOptions, IpVersion, RequestConfig, RequestError, RequestResult,
-    SLOW_READ_STREAM_WINDOW, TlsInfo, fault_not_built,
+    SLOW_READ_STREAM_WINDOW, TlsInfo, any_local_addr, content_length, fault_not_built,
+    request_fields_size, request_timed_out, resolve_server, timed_out,
 };
 
 /// UDP socket buffer size asked for QUIC (send and receive).
@@ -128,7 +129,7 @@ impl H3Factory {
 
     pub fn supports_multiplexed_lanes(&self) -> bool {
         match self {
-            H3Factory::Quinn(_) => true,
+            H3Factory::Quinn(_quinn) => true,
         }
     }
 
@@ -282,7 +283,7 @@ impl H3QuinnConnection {
 
         tokio::time::timeout(config.request_timeout, fut)
             .await
-            .map_err(|_| RequestError::timeout("Request timed out"))?
+            .map_err(request_timed_out)?
     }
 
     /// A request with a fault (`--bad-<name>`). A function of its own
@@ -317,7 +318,8 @@ impl H3QuinnConnection {
         let mut finish = true;
         let body_mode = match fault.kind {
             BadKind::Body(mode) => Some(mode),
-            BadKind::Cancel | BadKind::SlowRead | BadKind::SlowSend | BadKind::Drop(_) => None,
+            BadKind::Cancel | BadKind::SlowRead | BadKind::SlowSend => None,
+            BadKind::Drop(_drop_mode) => None,
         };
         if let Some(mode) = body_mode {
             let body = request_body.take().unwrap_or_default();
@@ -402,14 +404,23 @@ impl H3QuinnConnection {
             }
             if slow_send.is_some() {
                 // read the body, so the stream ends normally
-                while let Ok(Some(..)) = stream.recv_data().await {}
+                loop {
+                    match stream.recv_data().await {
+                        Ok(Some(_data)) => {}
+                        Ok(None) => break,
+                        Err(e) => {
+                            tracing::debug!("response body after a slow send ended: {e}");
+                            break;
+                        }
+                    }
+                }
                 return Ok(BadOutcome::Answered(response.status().as_u16()));
             }
             fault_after_head(stream, content_length(&response), fault).await
         };
         tokio::time::timeout(config.request_timeout, fut)
             .await
-            .map_err(|_| RequestError::timeout("Request timed out"))?
+            .map_err(request_timed_out)?
     }
 }
 
@@ -457,7 +468,7 @@ impl H3QuinnConnection {
         };
         let result = tokio::time::timeout(config.request_timeout, fut)
             .await
-            .map_err(|_| RequestError::timeout("Request timed out"));
+            .map_err(request_timed_out);
         if mode == DropMode::Reset {
             let handle = &self.drop_handle;
             match handle.endpoint.local_addr() {
@@ -581,15 +592,6 @@ async fn fault_after_head(
     }
 }
 
-/// The `content-length` of a response, if valid.
-fn content_length<T>(response: &http::Response<T>) -> Option<u64> {
-    response
-        .headers()
-        .get(http::header::CONTENT_LENGTH)
-        .and_then(|v| v.to_str().ok())
-        .and_then(|v| v.trim().parse::<u64>().ok())
-}
-
 pub struct H3QuinnFactory {
     quinn_config: quinn::ClientConfig,
     /// `quinn_config` with small stream windows (`ConnectOptions`).
@@ -624,7 +626,7 @@ impl H3QuinnFactory {
         connect_timeout: Duration,
         ip_version: Option<IpVersion>,
     ) -> Result<Self, RequestError> {
-        let (server_addrs, server_name) = parse_server_targets(url, ip_version)?;
+        let (server_addrs, server_name) = resolve_server(url, ip_version, 443)?;
         Ok(Self::new(
             quinn_config,
             server_addrs,
@@ -669,10 +671,7 @@ impl H3QuinnFactory {
             Some(socket2::Protocol::UDP),
         )
         .map_err(|e| RequestError::connect(format!("UDP socket creation failed: {e}")))?;
-        let local_bind_addr = match server_addr {
-            SocketAddr::V4(_) => "0.0.0.0:0".parse::<SocketAddr>().unwrap(),
-            SocketAddr::V6(_) => "[::]:0".parse::<SocketAddr>().unwrap(),
-        };
+        let local_bind_addr = any_local_addr(server_addr);
         socket
             .bind(&local_bind_addr.into())
             .map_err(|e| RequestError::connect(format!("UDP socket bind failed: {e}")))?;
@@ -699,7 +698,7 @@ impl H3QuinnFactory {
 
         let connection = tokio::time::timeout(self.connect_timeout, connecting)
             .await
-            .map_err(|_| RequestError::timeout("QUIC connect timed out"))?
+            .map_err(timed_out("QUIC connect"))?
             .map_err(|e| {
                 let msg = e.to_string();
                 if msg.contains("tls") || msg.contains("certificate") {
@@ -743,52 +742,8 @@ impl H3QuinnFactory {
     }
 }
 
-fn parse_server_targets(
-    url: &http::Uri,
-    ip_version: Option<IpVersion>,
-) -> Result<(Vec<SocketAddr>, String), RequestError> {
-    let host = url
-        .host()
-        .ok_or_else(|| RequestError::connect("URL has no host"))?;
-    let port = url.port_u16().unwrap_or(443);
-
-    let mut addrs = format!("{host}:{port}")
-        .to_socket_addrs()
-        .map_err(|e| RequestError::connect(format!("DNS resolution failed: {e}")))?
-        .collect::<Vec<_>>();
-    if let Some(version) = ip_version {
-        addrs.retain(|addr| {
-            matches!(
-                (version, addr),
-                (IpVersion::V4, SocketAddr::V4(_)) | (IpVersion::V6, SocketAddr::V6(_))
-            )
-        });
-    }
-    if addrs.is_empty() {
-        let detail = match ip_version {
-            Some(IpVersion::V4) => "DNS resolution returned no IPv4 addresses",
-            Some(IpVersion::V6) => "DNS resolution returned no IPv6 addresses",
-            None => "DNS resolution returned no addresses",
-        };
-        return Err(RequestError::connect(detail));
-    }
-
-    Ok((addrs, host.to_string()))
-}
-
 fn estimate_h3_request_size(config: &RequestConfig) -> u64 {
-    // QUIC frame overhead + QPACK compressed headers
-    let mut size = 20u64; // approximate QUIC overhead
-    size += config.method.as_str().len() as u64;
-    size += config
-        .url
-        .path_and_query()
-        .map_or(1, |pq| pq.as_str().len()) as u64;
-    for (name, value) in &config.headers {
-        size += (name.as_str().len() + value.as_bytes().len() + 2) as u64;
-    }
-    if let Some(ref body) = config.body {
-        size += body.len() as u64;
-    }
-    size
+    // about the QUIC/HTTP/3 framing, then QPACK fields and body
+    let body = config.body.as_ref().map_or(0, |body| body.len() as u64);
+    20 + request_fields_size(config) + body
 }

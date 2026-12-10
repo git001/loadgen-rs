@@ -288,7 +288,7 @@ pub fn print_summary(report: &RunReport) {
             report.status_2xx, report.status_3xx, report.status_4xx, report.status_5xx,
         );
         let mut statuses: Vec<_> = report.status_counts.iter().collect();
-        statuses.sort_by_key(|(k, _)| *k);
+        statuses.sort_by_key(|(code, _count)| *code);
         let status_str: Vec<String> = statuses.iter().map(|(k, v)| format!("{k}={v}")).collect();
         println!("Status detail:    {}", status_str.join(", "));
     }

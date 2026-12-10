@@ -252,9 +252,10 @@ pub fn run_plan(plan: RunPlan<'_>) -> Result<RunReport> {
         retry_refused: plan.retry_refused,
     });
 
-    let (total_requests, mode_str) = match plan.duration {
-        Some(_) => (u64::MAX, "duration"),
-        None => (plan.requests, "count"),
+    let (total_requests, mode_str) = if plan.duration.is_some() {
+        (u64::MAX, "duration")
+    } else {
+        (plan.requests, "count")
     };
     tracing::info!(
         "Starting benchmark: proto={protocol}, clients={}, threads={}, max_streams={}, mode={mode_str}",

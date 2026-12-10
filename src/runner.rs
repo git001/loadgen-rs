@@ -241,7 +241,7 @@ async fn run_worker_eventloop(
     start_barrier: Arc<Barrier>,
 ) -> WorkerMetrics {
     let mut worker_metrics = WorkerMetrics::new();
-    let is_h3 = matches!(factory.as_ref(), ConnectionFactory::H3(_));
+    let is_h3 = matches!(factory.as_ref(), ConnectionFactory::H3(_h3));
 
     // global index of the worker's first client
     let worker_client_base = worker_lane_base / lanes_per_client.max(1);
@@ -596,7 +596,8 @@ async fn run_h3_client_actor(
             match tokio::time::timeout(remaining, inflight.next()).await {
                 Ok(Some(done)) => done,
                 Ok(None) => continue,
-                Err(_) => break,
+                // the run's deadline came while requests were in flight
+                Err(_deadline_elapsed) => break,
             }
         } else {
             inflight
@@ -649,7 +650,7 @@ async fn run_h3_client_actor(
 
         match done.result {
             // counted above
-            Ok(Exchange::Fault(..)) => {}
+            Ok(Exchange::Fault(_outcome)) => {}
             Ok(Exchange::Response(result)) => {
                 if conn.is_none() {
                     conn = done.conn;
@@ -804,7 +805,7 @@ fn bad_outcome(
 ) -> Result<BadOutcome, ErrorClass> {
     match result {
         Ok(Exchange::Fault(outcome)) => Ok(*outcome),
-        Ok(Exchange::Response(..)) => Ok(BadOutcome::Completed),
+        Ok(Exchange::Response(_response)) => Ok(BadOutcome::Completed),
         Err(e) => {
             tracing::debug!("Unexpected end of a {kind:?} request: {e}");
             Err(e.class)
@@ -909,7 +910,8 @@ async fn run_lane_once(
                 conn = None;
                 tokio::time::sleep(REFUSED_RETRY_DELAY).await;
             }
-            Ok(..) | Err(..) => break result,
+            Ok(_exchange) => break result,
+            Err(_not_retried) => break result,
         }
     };
 
@@ -974,8 +976,8 @@ async fn run_worker_loop(
     let mut lane_retry_at = vec![Instant::now(); lane_count];
     let worker_clients = lane_count.div_ceil(lanes_per_client);
     let mut rps_pacers = rps_per_client.map(|rate| {
-        (0..worker_clients)
-            .map(|_| RpsPacer::new(rate, RPS_PACER_MAX_TOKENS, Instant::now()))
+        std::iter::repeat_with(|| RpsPacer::new(rate, RPS_PACER_MAX_TOKENS, Instant::now()))
+            .take(worker_clients)
             .collect::<Vec<_>>()
     });
     let mut rps_pacer_active = vec![false; worker_clients];
@@ -1109,7 +1111,8 @@ async fn run_worker_loop(
             match tokio::time::timeout(remaining, inflight.next()).await {
                 Ok(Some(done)) => done,
                 Ok(None) => continue,
-                Err(_) => break,
+                // the run's deadline came while requests were in flight
+                Err(_deadline_elapsed) => break,
             }
         } else {
             inflight
@@ -1165,7 +1168,7 @@ async fn run_worker_loop(
 
         match done.result {
             // counted above
-            Ok(Exchange::Fault(..)) => {}
+            Ok(Exchange::Fault(_outcome)) => {}
             Ok(Exchange::Response(result)) => {
                 if done.measuring {
                     let record_timing = if sample <= 1 {
