@@ -2,7 +2,7 @@ use std::sync::Arc;
 use std::{io::Cursor, path::Path};
 
 use anyhow::{Context, Result};
-use rustls::crypto::ring as ring_provider;
+use rustls::crypto::aws_lc_rs as crypto_provider;
 use rustls::pki_types::ServerName;
 
 use crate::cli::Protocol;
@@ -17,12 +17,12 @@ pub fn build_rustls_config(
     let cipher_suites = if let Some(ciphers) = tls_ciphers {
         parse_cipher_suites(ciphers, protocol)?
     } else {
-        ring_provider::default_provider().cipher_suites.clone()
+        crypto_provider::default_provider().cipher_suites.clone()
     };
 
     let provider = Arc::new(rustls::crypto::CryptoProvider {
         cipher_suites,
-        ..ring_provider::default_provider()
+        ..crypto_provider::default_provider()
     });
 
     let builder = rustls::ClientConfig::builder_with_provider(provider)
@@ -190,7 +190,7 @@ fn parse_cipher_suites(
     ciphers: &str,
     protocol: Protocol,
 ) -> Result<Vec<rustls::SupportedCipherSuite>> {
-    let all_suites = ring_provider::default_provider().cipher_suites.clone();
+    let all_suites = crypto_provider::default_provider().cipher_suites.clone();
     let mut result = Vec::new();
 
     for name in ciphers.split(',').map(|s| s.trim()) {

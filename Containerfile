@@ -1,5 +1,5 @@
 # === Builder Stage ===
-FROM docker.io/library/rust:1.93-bookworm AS builder
+FROM docker.io/library/rust:1.100-bookworm AS builder
 
 LABEL org.opencontainers.image.source=https://github.com/git001/loadgen-rs
 LABEL org.opencontainers.image.description="Load generator written in Rust"

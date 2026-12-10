@@ -2,6 +2,7 @@
 name = "loadgen-rs"
 version = "0.3.0"
 edition = "2024"
+rust-version = "1.100"
 description = "h2load-compatible HTTP benchmark client supporting HTTP/1.1, HTTP/2, and HTTP/3"
 
 [workspace]
@@ -24,12 +25,14 @@ futures-util = "0.3"
 tokio-rustls = "0.26"
 
 # TLS
-rustls = { version = "0.23", default-features = false, features = ["std", "ring", "logging", "tls12"] }
+# aws-lc-rs: rustls' default provider; key exchange prefers X25519MLKEM768
+# (post-quantum hybrid), as OpenSSL >= 3.5 does
+rustls = { version = "0.23", default-features = false, features = ["std", "aws_lc_rs", "prefer-post-quantum", "logging", "tls12"] }
 rustls-pemfile = "2"
 webpki-roots = "0.26"
 
 # HTTP/3 (QUIC)
-quinn = "0.11"
+quinn = { version = "0.11", default-features = false, features = ["log", "runtime-tokio", "rustls-aws-lc-rs", "bloom"] }
 h3 = "0.0.8"
 h3-quinn = "0.0.10"
 
