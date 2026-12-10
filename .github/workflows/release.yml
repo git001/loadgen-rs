@@ -139,7 +139,16 @@ jobs:
     name: Publish release
     needs: [prepare, build]
     runs-on: ubuntu-latest
+    env:
+      VERSION: ${{ needs.prepare.outputs.version }}
     steps:
+      - uses: actions/checkout@v7
+      - name: Check release notes
+        run: |
+          test -f "docs/release-notes/v${VERSION}.md" || {
+            echo "::error::docs/release-notes/v${VERSION}.md is missing"
+            exit 1
+          }
       - name: Download build artifacts
         uses: actions/download-artifact@v8
         with:
@@ -148,6 +157,7 @@ jobs:
       - name: Create GitHub release with all archives
         uses: softprops/action-gh-release@v3
         with:
+          body_path: docs/release-notes/v${{ env.VERSION }}.md
           generate_release_notes: true
           fail_on_unmatched_files: true
           files: |

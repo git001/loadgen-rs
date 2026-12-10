@@ -819,6 +819,27 @@ for configuration.
 
 Full documentation: `docs/distributed-mode.md`
 
+## Stability
+
+From 1.0.0 on, loadgen-rs follows semantic versioning for what scripts and tools rely on.
+Within 1.x:
+
+- **CLI**: options keep their name and meaning (h2load-compatible: `-n`, `-c`, `-t`, `-m`,
+  `-D`, `--rps`, ...). New options may be added; checks may get stricter only where the old
+  behaviour was a crash or a silently wrong run.
+- **JSON report** (JSONL, the FFI run result, the distributed merge): fields are only added,
+  never renamed, removed or given another meaning. Read it with a tolerant parser.
+- **CSV**: the header stays in its order; new columns are added at the end.
+- **FFI**: the C ABI (`loadgen_abi_version()` and `loadgen_step_abi_version()` = 1) and the
+  JSON it takes and returns (`BenchConfig`, step requests, reports) change only by adding
+  optional fields. A change that is not additive raises the ABI version and the major version.
+- **Deno SDK** (`ts/mod.ts`): exported functions, classes and types keep working; new
+  optional fields may appear.
+
+Not covered: the Rust library API of the `loadgen-rs` crate (its modules are public for the
+FFI crate and may change in any release), log output and the human-readable summary, and
+performance numbers.
+
 ## Dependencies
 
 ### Core binary (`loadgen-rs`)
