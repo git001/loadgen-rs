@@ -24,6 +24,10 @@ pub struct H1RawConnection {
     bytes_out_estimate: Option<u64>,
     request_head: Option<Vec<u8>>,
     read_buf: Vec<u8>,
+    /// Read buffer for the socket, zeroed once per connection: lives on the
+    /// heap, not in the request future, and is not zeroed again per read
+    /// (tokio-rustls zeroes the uninitialized part of a buffer on every read).
+    scratch: Box<[u8]>,
     read_pos: usize,
     /// The connection waited idle for this request: kept alive after a
     /// response, or connected ahead (`mark_idle`). The server may have
@@ -271,20 +275,15 @@ impl H1RawConnection {
         mut remaining: usize,
         tail_friendly: bool,
     ) -> Result<u64, RequestError> {
-        let mut bytes_in = 0u64;
-        let buffered = self.buffered().len();
-        if buffered > 0 {
-            let take = remaining.min(buffered);
-            bytes_in += take as u64;
-            remaining -= take;
-            self.consume(take);
-        }
+        let take = remaining.min(self.buffered().len());
+        let mut bytes_in = take as u64;
+        remaining -= take;
+        self.consume(take);
 
-        let mut tmp = [0u8; 16 * 1024];
+        // the body is only counted: read it into scratch, not into read_buf
         let mut chunks = 0u32;
         while remaining > 0 {
-            let max_read = remaining.min(tmp.len());
-            let n = self.read_stream(&mut tmp[..max_read]).await?;
+            let n = self.read_scratch(remaining).await?;
             if n == 0 {
                 return Err(RequestError::connect(
                     "Connection closed while reading response body",
@@ -341,14 +340,13 @@ impl H1RawConnection {
     }
 
     async fn read_to_eof_body(&mut self, tail_friendly: bool) -> Result<u64, RequestError> {
-        let mut bytes_in = self.buffered().len() as u64;
-        self.read_buf.clear();
-        self.read_pos = 0;
+        let buffered = self.buffered().len();
+        let mut bytes_in = buffered as u64;
+        self.consume(buffered);
 
-        let mut tmp = [0u8; 16 * 1024];
         let mut chunks = 0u32;
         loop {
-            let n = self.read_stream(&mut tmp).await?;
+            let n = self.read_scratch(usize::MAX).await?;
             if n == 0 {
                 break;
             }
@@ -389,22 +387,32 @@ impl H1RawConnection {
         Ok(())
     }
 
-    async fn read_more(&mut self) -> Result<usize, RequestError> {
-        let mut tmp = [0u8; 16 * 1024];
-        let n = self.read_stream(&mut tmp).await?;
-        if n > 0 {
-            self.response_seen = true;
-            self.read_buf.extend_from_slice(&tmp[..n]);
-        }
-        Ok(n)
-    }
-
-    async fn read_stream(&mut self, buf: &mut [u8]) -> Result<usize, RequestError> {
+    /// Reads what the socket has (at most `limit` bytes) into `scratch`.
+    /// A stack buffer instead would sit in every request future (16 KiB,
+    /// zeroed and moved per request, for all protocols, as the `Connection`
+    /// future takes the size of its largest variant).
+    async fn read_scratch(&mut self, limit: usize) -> Result<usize, RequestError> {
         let stream = self
             .stream
             .as_mut()
             .ok_or_else(|| RequestError::connect("raw h1 stream not connected"))?;
-        stream.read(buf).await.map_err(classify_io_error)
+        let len = limit.min(self.scratch.len());
+        let n = stream
+            .read(&mut self.scratch[..len])
+            .await
+            .map_err(classify_io_error)?;
+        if n > 0 {
+            self.response_seen = true;
+        }
+        Ok(n)
+    }
+
+    /// Reads what the socket has and appends it to `read_buf` (for the head
+    /// and chunked framing, which are parsed from there).
+    async fn read_more(&mut self) -> Result<usize, RequestError> {
+        let n = self.read_scratch(usize::MAX).await?;
+        self.read_buf.extend_from_slice(&self.scratch[..n]);
+        Ok(n)
     }
 
     #[inline]
@@ -433,6 +441,9 @@ impl H1RawConnection {
         }
     }
 }
+
+/// Size of the per-connection read buffer (`scratch`).
+const READ_CHUNK: usize = 16 * 1024;
 
 /// What the response head says about the body and the connection.
 struct ResponseHead {
@@ -550,6 +561,7 @@ impl H1RawFactory {
             bytes_out_estimate: None,
             request_head: None,
             read_buf: Vec::with_capacity(64 * 1024),
+            scratch: vec![0u8; READ_CHUNK].into_boxed_slice(),
             read_pos: 0,
             waited: false,
             response_seen: false,
