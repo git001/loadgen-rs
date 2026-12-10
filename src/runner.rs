@@ -9,8 +9,7 @@ use futures_util::stream::{FuturesUnordered, StreamExt};
 
 use crate::bad::{BadAction, BadConfig, BadKind, BadOutcome, BadSummary, LanePlan};
 use crate::driver::{
-    ConnectOptions, Connection, ConnectionFactory, RequestConfig, RequestError, RequestResult,
-    Retry,
+    ConnectOptions, Connection, ConnectionFactory, Exchange, RequestConfig, RequestError, Retry,
 };
 use crate::metrics::{ErrorClass, WorkerMetrics, add_histogram};
 
@@ -628,8 +627,8 @@ async fn run_h3_client_actor(
 
         match done.result {
             // counted above
-            Ok(Done::Bad(..)) => {}
-            Ok(Done::Response(result)) => {
+            Ok(Exchange::Fault(..)) => {}
+            Ok(Exchange::Response(result)) => {
                 if conn.is_none() {
                     conn = done.conn;
                 }
@@ -678,13 +677,7 @@ async fn run_h3_lane_once(
     measuring: bool,
     bad: Option<BadAction>,
 ) -> LaneCompletion {
-    let result = match bad {
-        None => conn.send_request(&config).await.map(Done::Response),
-        // boxed: keeps the larger fault futures out of this one
-        Some(action) => Box::pin(conn.send_bad(&config, action))
-            .await
-            .map(Done::Bad),
-    };
+    let result = conn.send_request(&config, bad).await;
     let bad = bad.map(|action| action.kind);
     if result.is_err() {
         return LaneCompletion {
@@ -781,11 +774,11 @@ fn merge_worker_metrics(into: &mut WorkerMetrics, mut from: WorkerMetrics) {
 /// How a request with a fault ended, for its counters.
 fn bad_outcome(
     kind: BadKind,
-    result: &Result<Done, RequestError>,
+    result: &Result<Exchange, RequestError>,
 ) -> Result<BadOutcome, ErrorClass> {
     match result {
-        Ok(Done::Bad(outcome)) => Ok(*outcome),
-        Ok(Done::Response(..)) => Ok(BadOutcome::Completed),
+        Ok(Exchange::Fault(outcome)) => Ok(*outcome),
+        Ok(Exchange::Response(..)) => Ok(BadOutcome::Completed),
         Err(e) => {
             tracing::debug!("Unexpected end of a {kind:?} request: {e}");
             Err(e.class)
@@ -793,17 +786,10 @@ fn bad_outcome(
     }
 }
 
-/// What a lane's request gave.
-enum Done {
-    Response(RequestResult),
-    /// A request with a fault (--bad-<name>).
-    Bad(BadOutcome),
-}
-
 struct LaneCompletion {
     lane_idx: usize,
     conn: Option<Connection>,
-    result: Result<Done, RequestError>,
+    result: Result<Exchange, RequestError>,
     measuring: bool,
     connect_us: Option<u64>,
     connect_addr: Option<SocketAddr>,
@@ -860,13 +846,7 @@ async fn run_lane_once(
         }
 
         let lane_conn = conn.as_mut().expect("lane connection should be available");
-        let result = match bad {
-            None => lane_conn.send_request(&config).await.map(Done::Response),
-            // boxed: keeps the larger fault futures out of this one
-            Some(action) => Box::pin(lane_conn.send_bad(&config, action))
-                .await
-                .map(Done::Bad),
-        };
+        let result = lane_conn.send_request(&config, bad).await;
         match &result {
             // the server did not process it: sent again, as a browser does
             Err(e) if e.retry != Retry::No && retries < config.retry_refused => {
@@ -1110,8 +1090,8 @@ async fn run_worker_loop(
 
         match done.result {
             // counted above
-            Ok(Done::Bad(..)) => {}
-            Ok(Done::Response(result)) => {
+            Ok(Exchange::Fault(..)) => {}
+            Ok(Exchange::Response(result)) => {
                 if done.measuring {
                     let record_timing = if sample <= 1 {
                         true

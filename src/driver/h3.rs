@@ -1,16 +1,18 @@
+use std::future::Future;
 use std::net::{SocketAddr, ToSocketAddrs};
 use std::path::Path;
+use std::pin::Pin;
 use std::time::{Duration, Instant};
 
 use bytes::Buf;
 
-use crate::bad::{BadAction, BadOutcome, SlowReadMode};
+use crate::bad::{BadAction, BadKind, BadOutcome, SlowReadMode};
 use crate::metrics::ErrorClass;
 use crate::tls;
 
 use super::{
-    ConnectOptions, IpVersion, RequestConfig, RequestError, RequestResult, SLOW_READ_STREAM_WINDOW,
-    TlsInfo,
+    ConnectOptions, Exchange, IpVersion, RequestConfig, RequestError, RequestResult,
+    SLOW_READ_STREAM_WINDOW, TlsInfo, fault_not_built,
 };
 
 /// UDP socket buffer size asked for QUIC (send and receive).
@@ -76,29 +78,10 @@ impl H3Connection {
     pub async fn send_request(
         &mut self,
         config: &RequestConfig,
-    ) -> Result<RequestResult, RequestError> {
+        fault: Option<BadAction>,
+    ) -> Result<Exchange, RequestError> {
         match self {
-            H3Connection::Quinn(c) => c.send_request(config).await,
-        }
-    }
-
-    pub async fn send_cancel(
-        &mut self,
-        config: &RequestConfig,
-        action: BadAction,
-    ) -> Result<BadOutcome, RequestError> {
-        match self {
-            H3Connection::Quinn(c) => c.send_cancel(config, action).await,
-        }
-    }
-
-    pub async fn send_slow_read(
-        &mut self,
-        config: &RequestConfig,
-        action: BadAction,
-    ) -> Result<BadOutcome, RequestError> {
-        match self {
-            H3Connection::Quinn(c) => c.send_slow_read(config, action).await,
+            H3Connection::Quinn(c) => c.send_request(config, fault).await,
         }
     }
 }
@@ -189,10 +172,21 @@ impl H3QuinnConnection {
         }
     }
 
+    /// Sends a request and reads its response. With a fault
+    /// (`--bad-<name>`), its hooks act at fixed points of the same path (so
+    /// that each h3 call has one call site and stays inlined): `cancel`
+    /// drops the stream at the cancel point, so quinn sends STOP_SENDING
+    /// (code 0; `stop_sending(H3_REQUEST_CANCELLED)` panics in h3-quinn
+    /// 0.0.10 while h3 has a read pending), the connection carries on;
+    /// `slow-read` does not read meanwhile, so quinn gives no credit (on a
+    /// connection with a small stream window, see `ConnectOptions`): `pause`
+    /// for a while; `stall` waits for the request timeout, as reading is the
+    /// only way h3 shows a reset and it would open the window.
     pub async fn send_request(
         &mut self,
         config: &RequestConfig,
-    ) -> Result<RequestResult, RequestError> {
+        fault: Option<BadAction>,
+    ) -> Result<Exchange, RequestError> {
         if self.request_template.is_none()
             || self.bytes_out_estimate.is_none()
             || (config.body.is_some() && self.request_body.is_none())
@@ -241,30 +235,77 @@ impl H3QuinnConnection {
             let header_ttfb = start.elapsed();
             let status = response.status().as_u16();
 
+            // fault hooks; all None/false on the normal path
+            let mut cancel_after = None;
+            let mut announced = None;
+            let mut slow_read = false;
+            if let Some(fault) = fault {
+                match fault.kind {
+                    BadKind::Cancel => {
+                        announced = content_length(&response);
+                        cancel_after = Some(fault.cancel_after(announced));
+                    }
+                    BadKind::SlowRead => {
+                        let (pause, mode) = fault.slow_read();
+                        slow_read = true;
+                        if mode == SlowReadMode::Stall {
+                            std::future::pending::<()>().await;
+                        }
+                        // a boxed dyn future keeps the timer's states and
+                        // code out of this future
+                        let sleep: Pin<Box<dyn Future<Output = ()>>> =
+                            Box::pin(tokio::time::sleep(pause));
+                        sleep.await;
+                    }
+                    kind => return Err(fault_not_built(kind)),
+                }
+            }
+            if cancel_after == Some(0) && announced != Some(0) {
+                drop(stream);
+                return Ok(Exchange::Fault(BadOutcome::Done));
+            }
+
             // Read response body
             let mut bytes_in = 0u64;
             let mut ttfb_us = header_ttfb.as_micros() as u64;
             let mut saw_body = false;
-            while let Some(chunk) = stream
-                .recv_data()
-                .await
-                .map_err(|e| RequestError::http(format!("H3 recv data failed: {e}")))?
-            {
+            loop {
+                let chunk = match stream.recv_data().await {
+                    Ok(Some(chunk)) => chunk,
+                    Ok(None) => break,
+                    Err(e) if slow_read => {
+                        tracing::debug!("slow read ended by the server: {e}");
+                        return Ok(Exchange::Fault(BadOutcome::EndedByServer));
+                    }
+                    Err(e) => return Err(RequestError::http(format!("H3 recv data failed: {e}"))),
+                };
                 if !saw_body {
                     ttfb_us = start.elapsed().as_micros() as u64;
                     saw_body = true;
                 }
                 bytes_in += chunk.remaining() as u64;
+                if let Some(after) = cancel_after
+                    && bytes_in >= after
+                    && !announced.is_some_and(|len| bytes_in >= len)
+                {
+                    drop(stream);
+                    return Ok(Exchange::Fault(BadOutcome::Done));
+                }
+            }
+            if fault.is_some() {
+                // the whole response came: before the cancel point, or
+                // after a slow read
+                return Ok(Exchange::Fault(BadOutcome::Completed));
             }
 
             let latency = start.elapsed();
-            Ok::<RequestResult, RequestError>(RequestResult {
+            Ok::<Exchange, RequestError>(Exchange::Response(RequestResult {
                 status,
                 latency_us: latency.as_micros() as u64,
                 ttfb_us,
                 bytes_in,
                 bytes_out,
-            })
+            }))
         };
 
         tokio::time::timeout(config.request_timeout, fut)
@@ -273,125 +314,13 @@ impl H3QuinnConnection {
     }
 }
 
-impl H3QuinnConnection {
-    /// `--bad-cancel`: reads the response body up to the cancel point, then
-    /// cancels the stream with `STOP_SENDING` (RFC 9114 4.1.1; the request
-    /// side is already finished); the connection stays and carries further
-    /// requests.
-    pub async fn send_cancel(
-        &mut self,
-        config: &RequestConfig,
-        action: BadAction,
-    ) -> Result<BadOutcome, RequestError> {
-        let fut = async {
-            let mut stream = self.start_request(config).await?;
-            let response = stream
-                .recv_response()
-                .await
-                .map_err(|e| RequestError::http(format!("H3 recv response failed: {e}")))?;
-            let content_length = response
-                .headers()
-                .get(http::header::CONTENT_LENGTH)
-                .and_then(|v| v.to_str().ok())
-                .and_then(|v| v.trim().parse::<u64>().ok());
-            let cancel_after = action.cancel_after(content_length);
-            let mut received = 0u64;
-            while received < cancel_after {
-                let chunk = stream
-                    .recv_data()
-                    .await
-                    .map_err(|e| RequestError::http(format!("H3 recv data failed: {e}")))?;
-                let Some(chunk) = chunk else {
-                    return Ok(BadOutcome::Completed);
-                };
-                received += chunk.remaining() as u64;
-            }
-            if content_length.is_some_and(|len| received >= len) {
-                return Ok(BadOutcome::Completed);
-            }
-            // Not stream.stop_sending(H3_REQUEST_CANCELLED): h3-quinn 0.0.10
-            // unwraps the QUIC receive stream there, which panics while h3
-            // has a read pending on it. Dropping the stream makes quinn send
-            // STOP_SENDING itself (code 0).
-            drop(stream);
-            Ok(BadOutcome::Done)
-        };
-
-        tokio::time::timeout(config.request_timeout, fut)
-            .await
-            .map_err(|_| RequestError::timeout("Request timed out"))?
-    }
-
-    /// `--bad-slow-read`: after the response head the stream is not read,
-    /// so quinn gives no more flow-control credit (on a connection with a
-    /// small stream window, see `ConnectOptions`): `pause` for a while, then
-    /// the body is read on. `stall` waits for the request timeout: reading
-    /// is the only way h3 shows whether the server reset the stream, and
-    /// reading opens the window.
-    pub async fn send_slow_read(
-        &mut self,
-        config: &RequestConfig,
-        action: BadAction,
-    ) -> Result<BadOutcome, RequestError> {
-        let (pause, mode) = action.slow_read();
-        let fut = async {
-            let mut stream = self.start_request(config).await?;
-            stream
-                .recv_response()
-                .await
-                .map_err(|e| RequestError::http(format!("H3 recv response failed: {e}")))?;
-            if mode == SlowReadMode::Stall {
-                std::future::pending::<()>().await;
-            }
-            tokio::time::sleep(pause).await;
-            loop {
-                match stream.recv_data().await {
-                    Ok(Some(..)) => {}
-                    Ok(None) => return Ok(BadOutcome::Completed),
-                    Err(e) => {
-                        tracing::debug!("slow read ended by the server: {e}");
-                        return Ok(BadOutcome::EndedByServer);
-                    }
-                }
-            }
-        };
-
-        tokio::time::timeout(config.request_timeout, fut)
-            .await
-            .map_err(|_| RequestError::timeout("Request timed out"))?
-    }
-
-    /// Opens a stream for a request with a fault, sends the request and
-    /// finishes it.
-    async fn start_request(
-        &mut self,
-        config: &RequestConfig,
-    ) -> Result<
-        h3::client::RequestStream<h3_quinn::BidiStream<bytes::Bytes>, bytes::Bytes>,
-        RequestError,
-    > {
-        self.prepare_request_template(config);
-        let request = self
-            .request_template
-            .clone()
-            .expect("h3 request template should be prepared");
-        let mut stream = self
-            .send_request
-            .send_request(request)
-            .await
-            .map_err(|e| RequestError::http(format!("H3 send failed: {e}")))?;
-        if let Some(body) = self.request_body.clone() {
-            stream
-                .send_data(body)
-                .await
-                .map_err(|e| RequestError::http(format!("H3 body send failed: {e}")))?;
-        }
-        stream
-            .finish()
-            .await
-            .map_err(|e| RequestError::http(format!("H3 finish failed: {e}")))?;
-        Ok(stream)
-    }
+/// The `content-length` of a response, if valid.
+fn content_length<T>(response: &http::Response<T>) -> Option<u64> {
+    response
+        .headers()
+        .get(http::header::CONTENT_LENGTH)
+        .and_then(|v| v.to_str().ok())
+        .and_then(|v| v.trim().parse::<u64>().ok())
 }
 
 pub struct H3QuinnFactory {

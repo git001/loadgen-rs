@@ -1,4 +1,6 @@
+use std::future::Future;
 use std::net::{SocketAddr, ToSocketAddrs};
+use std::pin::Pin;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -9,10 +11,11 @@ use tokio_rustls::TlsConnector;
 use tokio_rustls::client::TlsStream;
 
 use super::{
-    ConnectOptions, IpVersion, RequestConfig, RequestError, RequestResult, Retry,
-    SLOW_READ_TCP_RCVBUF, TlsInfo, maybe_enable_tcp_quickack, tls_info_from_rustls_conn,
+    ConnectOptions, Exchange, IpVersion, RequestConfig, RequestError, RequestResult, Retry,
+    SLOW_READ_TCP_RCVBUF, TlsInfo, fault_not_built, maybe_enable_tcp_quickack,
+    tls_info_from_rustls_conn,
 };
-use crate::bad::{BadAction, BadOutcome, SlowReadMode};
+use crate::bad::{BadAction, BadKind, BadOutcome, SlowReadMode};
 use crate::metrics::ErrorClass;
 
 #[derive(Debug)]
@@ -103,10 +106,15 @@ impl H1RawConnection {
         }
     }
 
+    /// Sends a request and reads its response. With a fault
+    /// (`--bad-<name>`), the request goes the same way up to the response
+    /// head (one call site per function, so the normal path stays
+    /// inlined), then on in `fault_after_head`.
     pub async fn send_request(
         &mut self,
         config: &RequestConfig,
-    ) -> Result<RequestResult, RequestError> {
+        fault: Option<BadAction>,
+    ) -> Result<Exchange, RequestError> {
         self.prepare_request_template(config);
         let request_timeout = config.request_timeout;
         let start = Instant::now();
@@ -117,17 +125,45 @@ impl H1RawConnection {
         self.response_seen = false;
 
         let fut = async {
-            self.write_request(config).await?;
+            let stream = self
+                .stream
+                .as_mut()
+                .ok_or_else(|| RequestError::connect("raw h1 stream not connected"))?;
+            let head = self
+                .request_head
+                .as_ref()
+                .expect("raw h1 request head should be prepared");
+            if let Some(body) = &config.body {
+                // Single write: merge head + body to avoid extra syscall
+                let mut combined = Vec::with_capacity(head.len() + body.len());
+                combined.extend_from_slice(head);
+                combined.extend_from_slice(body);
+                stream
+                    .write_all(&combined)
+                    .await
+                    .map_err(classify_io_error)?;
+            } else {
+                stream.write_all(head).await.map_err(classify_io_error)?;
+            }
+            stream.flush().await.map_err(classify_io_error)?;
 
+            let head = self.read_response_head(start).await?;
+            if let Some(fault) = fault {
+                // a boxed dyn future: neither its states nor its code (a
+                // virtual poll) go into this future, which stays small enough
+                // to be inlined
+                let fault_future: Pin<Box<dyn Future<Output = _> + '_>> =
+                    Box::pin(self.fault_after_head(config, head, fault));
+                return fault_future.await.map(Exchange::Fault);
+            }
             let ResponseHead {
                 status,
                 content_length,
                 chunked,
                 close,
                 ttfb_us,
-            } = self.read_response_head(start).await?;
-            let method_is_head = config.method == http::Method::HEAD;
-            let has_no_body = method_is_head || status / 100 == 1 || status == 204 || status == 304;
+            } = head;
+            let has_no_body = has_no_body(config, status);
 
             let bytes_in = if has_no_body {
                 0
@@ -150,13 +186,13 @@ impl H1RawConnection {
             }
 
             let latency = start.elapsed();
-            Ok::<RequestResult, RequestError>(RequestResult {
+            Ok::<Exchange, RequestError>(Exchange::Response(RequestResult {
                 status,
                 latency_us: latency.as_micros() as u64,
                 ttfb_us,
                 bytes_in,
                 bytes_out,
-            })
+            }))
         };
 
         let result = tokio::time::timeout(request_timeout, fut)
@@ -165,128 +201,94 @@ impl H1RawConnection {
         self.finish(result, waited, config)
     }
 
-    /// `--bad-cancel`: reads the response body up to the cancel point, then
-    /// closes the connection (HTTP/1.1 has no other way; with unread data
-    /// the kernel sends RST instead of FIN). The next request connects anew.
-    pub async fn send_cancel(
+    /// A fault after the response head. It reads with its own helpers
+    /// (`skip_body_bytes`, `read_chunked_upto`), not those of the normal
+    /// path, which then keep one call site.
+    ///
+    /// - `cancel`: reads the body up to the cancel point, then closes the
+    ///   connection (HTTP/1.1 has no other way; with unread data the kernel
+    ///   sends RST instead of FIN). The next request connects anew.
+    /// - `slow-read`: does not read the socket (on a connection with a
+    ///   small `SO_RCVBUF`, see `ConnectOptions`): `pause` for a while,
+    ///   then reads the body; `stall` until the server closes the
+    ///   connection (or the request timeout).
+    async fn fault_after_head(
         &mut self,
         config: &RequestConfig,
-        action: BadAction,
+        head: ResponseHead,
+        fault: BadAction,
     ) -> Result<BadOutcome, RequestError> {
-        self.prepare_request_template(config);
-        let start = Instant::now();
-        let waited = self.waited;
-        self.response_seen = false;
-
-        let fut = async {
-            self.write_request(config).await?;
-            let head = self.read_response_head(start).await?;
-            let has_no_body = config.method == http::Method::HEAD
-                || head.status / 100 == 1
-                || head.status == 204
-                || head.status == 304;
-            let cancel_after = action.cancel_after(head.content_length);
-
-            let completed = if has_no_body {
-                true
-            } else if let Some(len) = head.content_length {
-                if cancel_after >= len {
-                    self.read_content_length_body(len as usize, false).await?;
+        let no_body = has_no_body(config, head.status);
+        let read_to_eof = !no_body && head.content_length.is_none() && !head.chunked;
+        match fault.kind {
+            BadKind::Cancel => {
+                let cancel_after = fault.cancel_after(head.content_length);
+                let completed = if no_body {
                     true
+                } else if let Some(len) = head.content_length {
+                    if cancel_after >= len {
+                        if self.skip_body_bytes(len).await? {
+                            return Err(RequestError::connect(
+                                "Connection closed while reading response body",
+                            ));
+                        }
+                        true
+                    } else {
+                        self.skip_body_bytes(cancel_after).await?
+                    }
+                } else if head.chunked {
+                    self.read_chunked_upto(cancel_after).await?
                 } else {
                     self.skip_body_bytes(cancel_after).await?
-                }
-            } else if head.chunked {
-                self.read_chunked_upto(cancel_after).await?
-            } else {
-                self.skip_body_bytes(cancel_after).await?
-            };
-            if completed {
-                let read_to_eof = !has_no_body && head.content_length.is_none() && !head.chunked;
-                if head.close || read_to_eof {
+                };
+                if !completed || head.close || read_to_eof {
                     self.close();
                 }
-                return Ok(BadOutcome::Completed);
+                Ok(if completed {
+                    BadOutcome::Completed
+                } else {
+                    BadOutcome::Done
+                })
             }
-            self.close();
-            Ok(BadOutcome::Done)
-        };
-
-        let result = tokio::time::timeout(config.request_timeout, fut)
-            .await
-            .map_err(|_| RequestError::timeout("Request timed out"))?;
-        self.finish(result, waited, config)
-    }
-
-    /// `--bad-slow-read`: after the response head the socket is not read
-    /// (on a connection with a small `SO_RCVBUF`, see `ConnectOptions`):
-    /// `pause` for a while, then the body is read on; `stall` until the
-    /// server closes the connection (or the request timeout). Either way
-    /// the server may end it meanwhile.
-    pub async fn send_slow_read(
-        &mut self,
-        config: &RequestConfig,
-        action: BadAction,
-    ) -> Result<BadOutcome, RequestError> {
-        self.prepare_request_template(config);
-        let (pause, mode) = action.slow_read();
-        let start = Instant::now();
-        let waited = self.waited;
-        self.response_seen = false;
-
-        let fut = async {
-            self.write_request(config).await?;
-            let head = self.read_response_head(start).await?;
-            if mode == SlowReadMode::Stall {
-                self.wait_for_close().await?;
-                self.close();
-                return Ok(BadOutcome::EndedByServer);
-            }
-            tokio::time::sleep(pause).await;
-            match self.read_body(config, &head).await {
-                Ok(()) => {
-                    if head.close {
-                        self.close();
+            BadKind::SlowRead => {
+                let (pause, mode) = fault.slow_read();
+                if mode == SlowReadMode::Stall {
+                    self.wait_for_close().await?;
+                    self.close();
+                    return Ok(BadOutcome::EndedByServer);
+                }
+                tokio::time::sleep(pause).await;
+                let read = if no_body {
+                    Ok(false)
+                } else if let Some(len) = head.content_length {
+                    self.skip_body_bytes(len).await
+                } else if head.chunked {
+                    self.read_chunked_upto(u64::MAX).await.map(|_| false)
+                } else {
+                    self.skip_body_bytes(u64::MAX).await.map(|_| false)
+                };
+                match read {
+                    // all of the body came
+                    Ok(false) => {
+                        if head.close || read_to_eof {
+                            self.close();
+                        }
+                        Ok(BadOutcome::Completed)
                     }
-                    Ok(BadOutcome::Completed)
-                }
-                Err(e) => {
-                    tracing::debug!("slow read ended by the server: {e}");
-                    self.close();
-                    Ok(BadOutcome::EndedByServer)
+                    // closed before the end of the body
+                    Ok(true) => {
+                        self.close();
+                        Ok(BadOutcome::EndedByServer)
+                    }
+                    Err(e) => {
+                        tracing::debug!("slow read ended by the server: {e}");
+                        self.close();
+                        Ok(BadOutcome::EndedByServer)
+                    }
                 }
             }
-        };
-
-        let result = tokio::time::timeout(config.request_timeout, fut)
-            .await
-            .map_err(|_| RequestError::timeout("Request timed out"))?;
-        self.finish(result, waited, config)
-    }
-
-    /// Reads the body the head announces (for requests with a fault; the
-    /// normal path reads it in `send_request`).
-    async fn read_body(
-        &mut self,
-        config: &RequestConfig,
-        head: &ResponseHead,
-    ) -> Result<(), RequestError> {
-        let has_no_body = config.method == http::Method::HEAD
-            || head.status / 100 == 1
-            || head.status == 204
-            || head.status == 304;
-        if has_no_body {
-            return Ok(());
+            kind => Err(fault_not_built(kind)),
         }
-        if let Some(len) = head.content_length {
-            self.read_content_length_body(len as usize, false).await?;
-        } else if head.chunked {
-            self.read_chunked_body(false).await?;
-        } else {
-            self.read_to_eof_body(false).await?;
-            self.close();
-        }
-        Ok(())
     }
 
     /// Waits, without reading, until the server closes the connection (FIN
@@ -309,32 +311,6 @@ impl H1RawConnection {
             // again later instead of spinning
             tokio::time::sleep(STALL_POLL).await;
         }
-    }
-
-    /// Writes the request head and body.
-    async fn write_request(&mut self, config: &RequestConfig) -> Result<(), RequestError> {
-        let stream = self
-            .stream
-            .as_mut()
-            .ok_or_else(|| RequestError::connect("raw h1 stream not connected"))?;
-
-        let head = self
-            .request_head
-            .as_ref()
-            .expect("raw h1 request head should be prepared");
-        if let Some(body) = &config.body {
-            // Single write: merge head + body to avoid extra syscall
-            let mut combined = Vec::with_capacity(head.len() + body.len());
-            combined.extend_from_slice(head);
-            combined.extend_from_slice(body);
-            stream
-                .write_all(&combined)
-                .await
-                .map_err(classify_io_error)?;
-        } else {
-            stream.write_all(head).await.map_err(classify_io_error)?;
-        }
-        stream.flush().await.map_err(classify_io_error)
     }
 
     /// After a request: the connection waits idle for the next one; a
@@ -657,6 +633,11 @@ impl H1RawConnection {
             self.read_pos = 0;
         }
     }
+}
+
+/// Whether a response has no body (RFC 9112 6.3).
+fn has_no_body(config: &RequestConfig, status: u16) -> bool {
+    config.method == http::Method::HEAD || status / 100 == 1 || status == 204 || status == 304
 }
 
 /// How often a stalled read looks whether the server closed.

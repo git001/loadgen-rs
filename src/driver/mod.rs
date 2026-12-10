@@ -33,6 +33,19 @@ pub struct RequestResult {
     pub bytes_out: u64,
 }
 
+/// What a request gave: a response, or (with a fault) how the fault ended.
+#[derive(Debug)]
+pub enum Exchange {
+    Response(RequestResult),
+    Fault(BadOutcome),
+}
+
+/// A fault the driver has no hook for; such options fail at start, so this
+/// is a guard only.
+pub fn fault_not_built(kind: BadKind) -> RequestError {
+    RequestError::http(format!("fault {kind:?} is not built for this protocol"))
+}
+
 /// Error from a benchmark request with classification.
 #[derive(Debug)]
 pub struct RequestError {
@@ -266,37 +279,18 @@ impl Connection {
         }
     }
 
+    /// Sends a request; with a fault (`--bad-<name>`) as that says. One
+    /// path for both, so that each call in it has one call site and stays
+    /// inlined (separate fault functions cost 2-4 % rps).
     pub async fn send_request(
         &mut self,
         config: &RequestConfig,
-    ) -> Result<RequestResult, RequestError> {
+        fault: Option<BadAction>,
+    ) -> Result<Exchange, RequestError> {
         match self {
-            Connection::H1Raw(c) => c.send_request(config).await,
-            Connection::H2(c) => c.send_request(config).await,
-            Connection::H3(c) => c.send_request(config).await,
-        }
-    }
-
-    /// Sends a request with a fault (`--bad-<name>`); the counting is the
-    /// caller's. Faults not built for a protocol are rejected at start.
-    pub async fn send_bad(
-        &mut self,
-        config: &RequestConfig,
-        action: BadAction,
-    ) -> Result<BadOutcome, RequestError> {
-        match (self, action.kind) {
-            (Connection::H1Raw(c), BadKind::Cancel) => c.send_cancel(config, action).await,
-            (Connection::H2(c), BadKind::Cancel) => c.send_cancel(config, action).await,
-            (Connection::H3(c), BadKind::Cancel) => c.send_cancel(config, action).await,
-            (Connection::H1Raw(c), BadKind::SlowRead) => c.send_slow_read(config, action).await,
-            (Connection::H2(c), BadKind::SlowRead) => c.send_slow_read(config, action).await,
-            (Connection::H3(c), BadKind::SlowRead) => c.send_slow_read(config, action).await,
-            (_, BadKind::SlowSend | BadKind::Body(..) | BadKind::Drop(..)) => {
-                Err(RequestError::http(format!(
-                    "fault {:?} is not built for this protocol",
-                    action.kind
-                )))
-            }
+            Connection::H1Raw(c) => c.send_request(config, fault).await,
+            Connection::H2(c) => c.send_request(config, fault).await,
+            Connection::H3(c) => c.send_request(config, fault).await,
         }
     }
 }
