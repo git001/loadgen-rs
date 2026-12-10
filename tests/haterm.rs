@@ -458,3 +458,65 @@ fn h3_cancel_stops_the_stream_and_keeps_the_connection() {
         "STOP_SENDING keeps the connection: {r:?}"
     );
 }
+
+/// `--bad-slow-read` with a pause: every slow read gets its whole response,
+/// on all protocols; the other requests (also on the same connection) and
+/// the good clients have no errors. Duration mode: the bad clients, slowed
+/// by their small receive buffers, would get few requests of a -n budget.
+#[test]
+fn slow_read_pause_completes_on_h1_h2_h3() {
+    let Some(ht) = Haterm::start(None, None) else {
+        return;
+    };
+    for (protocol, url) in [
+        ("h1", ht.clear_url("s=256k")),
+        ("h2", ht.tls_url("s=256k")),
+        ("h3", ht.tls_url("s=256k")),
+    ] {
+        let r = run(
+            json!({"url": url, "protocol": protocol, "insecure": true}),
+            json!({"requests": 0, "duration_s": 2.0, "clients": 4, "max_streams": 2,
+                   "seed": 4, "bad_share": 0.5, "bad_slow_read": 0.3,
+                   "bad_slow_read_for_s": 0.2}),
+        );
+        let bad = r.bad_run.as_ref().expect("bad counters reported");
+        let slow = bad.bad.slow_read.as_ref().expect("slow_read counters");
+        assert!(slow.sent > 0, "{protocol}: {r:?}");
+        assert_eq!(slow.completed, slow.sent, "{protocol}: {r:?}");
+        assert_eq!(slow.unexpected, 0, "{protocol}: {r:?}");
+        assert_eq!(r.err_total, 0, "{protocol}: {r:?}");
+        assert_eq!(bad.good.err_total, 0, "{protocol}: {r:?}");
+        assert!(bad.good.requests > 0, "{protocol}: {r:?}");
+    }
+}
+
+/// `--bad-slow-read-mode stall`: HATerm has no deadline for a client that
+/// stops reading, so a stall ends with the request timeout; checked is
+/// only that stalls are sent and the run ends, with each stall counted
+/// once and the other streams of the stalled HTTP/2 connections going on.
+#[test]
+fn slow_read_stall_ends_and_other_streams_go_on() {
+    let Some(ht) = Haterm::start(None, None) else {
+        return;
+    };
+    let r = run(
+        json!({"url": ht.tls_url("s=8m"), "protocol": "h2", "insecure": true}),
+        json!({"requests": 0, "duration_s": 3.0, "clients": 2, "max_streams": 4,
+               "request_timeout_s": 1.0, "seed": 5, "bad_share": 0.5,
+               "bad_slow_read": 0.2, "bad_slow_read_mode": "stall"}),
+    );
+    let bad = r.bad_run.as_ref().expect("bad counters reported");
+    let slow = bad.bad.slow_read.as_ref().expect("slow_read counters");
+    assert!(slow.sent > 0, "{r:?}");
+    assert_eq!(
+        slow.sent,
+        slow.completed + slow.ended_by_server + slow.unexpected,
+        "{r:?}"
+    );
+    assert_eq!(r.err_total, 0, "{r:?}");
+    assert_eq!(
+        r.requests_completed,
+        r.ok + r.err_total + bad.bad_total,
+        "{r:?}"
+    );
+}

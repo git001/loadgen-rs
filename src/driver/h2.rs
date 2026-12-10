@@ -6,11 +6,11 @@ use rustls::pki_types::ServerName;
 use tokio::net::{TcpSocket, TcpStream};
 use tokio_rustls::TlsConnector;
 
-use crate::bad::{BadAction, BadOutcome};
+use crate::bad::{BadAction, BadOutcome, SlowReadMode};
 
 use super::{
-    IpVersion, RequestConfig, RequestError, RequestResult, Retry, TlsInfo,
-    maybe_enable_tcp_quickack, tls_info_from_rustls_conn,
+    ConnectOptions, IpVersion, RequestConfig, RequestError, RequestResult, Retry,
+    SLOW_READ_STREAM_WINDOW, TlsInfo, maybe_enable_tcp_quickack, tls_info_from_rustls_conn,
 };
 
 trait IoStream: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send {}
@@ -27,6 +27,9 @@ pub struct H2Connection {
     end_of_stream: bool,
     bytes_out_estimate: Option<u64>,
     tls_info: TlsInfo,
+    /// Flow-control capacity released at once: below the stream window,
+    /// else a small window (`ConnectOptions`) is never opened again.
+    release_batch: usize,
 }
 
 const H2_STREAM_WINDOW: u32 = 1 << 30;
@@ -107,7 +110,7 @@ impl H2Connection {
                 let len = chunk.len();
                 bytes_in += len as u64;
                 pending_release = pending_release.saturating_add(len);
-                if pending_release >= H2_RELEASE_BATCH_BYTES {
+                if pending_release >= self.release_batch {
                     recv.flow_control()
                         .release_capacity(pending_release)
                         .map_err(classify_h2_stream_error)?;
@@ -146,25 +149,8 @@ impl H2Connection {
         config: &RequestConfig,
         action: BadAction,
     ) -> Result<BadOutcome, RequestError> {
-        self.prepare_request_template(config);
-        let request = self
-            .request_template
-            .clone()
-            .expect("h2 request template should be prepared");
-        let request_body = self.request_body.clone();
-        let end_of_stream = self.end_of_stream;
-
         let fut = async {
-            let (response_fut, mut send_stream) = self
-                .sender
-                .send_request(request, end_of_stream)
-                .map_err(classify_h2_open_error)?;
-            if let Some(body) = request_body {
-                send_stream
-                    .send_data(body, true)
-                    .map_err(classify_h2_stream_error)?;
-            }
-
+            let (response_fut, mut send_stream) = self.start_request(config)?;
             let response = response_fut.await.map_err(classify_h2_stream_error)?;
             let content_length = response
                 .headers()
@@ -194,6 +180,72 @@ impl H2Connection {
         tokio::time::timeout(config.request_timeout, fut)
             .await
             .map_err(|_| RequestError::timeout("Request timed out"))?
+    }
+
+    /// `--bad-slow-read`: after the response head, no WINDOW_UPDATE for
+    /// the stream (on a connection with a small stream window, see
+    /// `ConnectOptions`): `pause` for a while, then the body is read on;
+    /// `stall` until the server ends the stream (or the request timeout).
+    pub async fn send_slow_read(
+        &mut self,
+        config: &RequestConfig,
+        action: BadAction,
+    ) -> Result<BadOutcome, RequestError> {
+        let (pause, mode) = action.slow_read();
+        let fut = async {
+            let (response_fut, _send_stream) = self.start_request(config)?;
+            let response = response_fut.await.map_err(classify_h2_stream_error)?;
+            let mut recv = response.into_body();
+            if mode == SlowReadMode::Pause {
+                // h2 buffers up to the stream window meanwhile
+                tokio::time::sleep(pause).await;
+            }
+            // stall: data taken from h2's buffer, but its capacity is not
+            // released, so the window stays shut
+            let release = mode == SlowReadMode::Pause;
+            loop {
+                match recv.data().await {
+                    None => return Ok(BadOutcome::Completed),
+                    Some(Err(e)) => {
+                        tracing::debug!("slow read ended by the server: {e}");
+                        return Ok(BadOutcome::EndedByServer);
+                    }
+                    Some(Ok(chunk)) => {
+                        if release && let Err(e) = recv.flow_control().release_capacity(chunk.len())
+                        {
+                            tracing::debug!("slow read ended by the server: {e}");
+                            return Ok(BadOutcome::EndedByServer);
+                        }
+                    }
+                }
+            }
+        };
+
+        tokio::time::timeout(config.request_timeout, fut)
+            .await
+            .map_err(|_| RequestError::timeout("Request timed out"))?
+    }
+
+    /// Opens a stream for a request with a fault and sends the request.
+    fn start_request(
+        &mut self,
+        config: &RequestConfig,
+    ) -> Result<(h2::client::ResponseFuture, h2::SendStream<bytes::Bytes>), RequestError> {
+        self.prepare_request_template(config);
+        let request = self
+            .request_template
+            .clone()
+            .expect("h2 request template should be prepared");
+        let (response_fut, mut send_stream) = self
+            .sender
+            .send_request(request, self.end_of_stream)
+            .map_err(classify_h2_open_error)?;
+        if let Some(body) = self.request_body.clone() {
+            send_stream
+                .send_data(body, true)
+                .map_err(classify_h2_stream_error)?;
+        }
+        Ok((response_fut, send_stream))
     }
 }
 
@@ -258,7 +310,7 @@ impl H2Factory {
         })
     }
 
-    pub async fn connect(&self) -> Result<H2Connection, RequestError> {
+    pub async fn connect(&self, options: ConnectOptions) -> Result<H2Connection, RequestError> {
         let (tcp, remote_addr) =
             connect_tcp_with_fallback(&self.server_addrs, self.connect_timeout).await?;
         if let Err(e) = tcp.set_nodelay(true) {
@@ -282,9 +334,14 @@ impl H2Factory {
             (Box::new(tcp), TlsInfo::default())
         };
 
+        let stream_window = if options.small_receive_buffers {
+            SLOW_READ_STREAM_WINDOW
+        } else {
+            H2_STREAM_WINDOW
+        };
         let mut builder = h2::client::Builder::new();
         builder
-            .initial_window_size(H2_STREAM_WINDOW)
+            .initial_window_size(stream_window)
             .initial_connection_window_size(H2_CONN_WINDOW)
             .max_frame_size(H2_MAX_FRAME)
             .initial_max_send_streams(1_000)
@@ -310,6 +367,7 @@ impl H2Factory {
             end_of_stream: true,
             bytes_out_estimate: None,
             tls_info,
+            release_batch: H2_RELEASE_BATCH_BYTES.min(stream_window as usize / 2),
         })
     }
 }

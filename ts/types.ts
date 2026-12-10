@@ -27,6 +27,9 @@ export interface BenchConfig {
   bad_share?: number;
   bad_cancel?: number;
   bad_cancel_after?: number;
+  bad_slow_read?: number;
+  bad_slow_read_for_s?: number;
+  bad_slow_read_mode?: "pause" | "stall";
   rps?: number;
   insecure?: boolean;
   tls_ciphers?: string;

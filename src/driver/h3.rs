@@ -4,11 +4,14 @@ use std::time::{Duration, Instant};
 
 use bytes::Buf;
 
-use crate::bad::{BadAction, BadOutcome};
+use crate::bad::{BadAction, BadOutcome, SlowReadMode};
 use crate::metrics::ErrorClass;
 use crate::tls;
 
-use super::{IpVersion, RequestConfig, RequestError, RequestResult, TlsInfo};
+use super::{
+    ConnectOptions, IpVersion, RequestConfig, RequestError, RequestResult, SLOW_READ_STREAM_WINDOW,
+    TlsInfo,
+};
 
 /// UDP socket buffer size asked for QUIC (send and receive).
 const UDP_BUFFER_BYTES: usize = 4 * 1024 * 1024;
@@ -88,6 +91,16 @@ impl H3Connection {
             H3Connection::Quinn(c) => c.send_cancel(config, action).await,
         }
     }
+
+    pub async fn send_slow_read(
+        &mut self,
+        config: &RequestConfig,
+        action: BadAction,
+    ) -> Result<BadOutcome, RequestError> {
+        match self {
+            H3Connection::Quinn(c) => c.send_slow_read(config, action).await,
+        }
+    }
 }
 
 /// Factory for creating HTTP/3 (quinn) connections.
@@ -116,9 +129,9 @@ impl H3Factory {
         }
     }
 
-    pub async fn connect(&self) -> Result<H3Connection, RequestError> {
+    pub async fn connect(&self, options: ConnectOptions) -> Result<H3Connection, RequestError> {
         match self {
-            H3Factory::Quinn(f) => f.connect().await.map(H3Connection::Quinn),
+            H3Factory::Quinn(f) => f.connect(options).await.map(H3Connection::Quinn),
         }
     }
 }
@@ -270,30 +283,8 @@ impl H3QuinnConnection {
         config: &RequestConfig,
         action: BadAction,
     ) -> Result<BadOutcome, RequestError> {
-        self.prepare_request_template(config);
-        let request = self
-            .request_template
-            .clone()
-            .expect("h3 request template should be prepared");
-        let request_body = self.request_body.clone();
-
         let fut = async {
-            let mut stream = self
-                .send_request
-                .send_request(request)
-                .await
-                .map_err(|e| RequestError::http(format!("H3 send failed: {e}")))?;
-            if let Some(body) = request_body {
-                stream
-                    .send_data(body)
-                    .await
-                    .map_err(|e| RequestError::http(format!("H3 body send failed: {e}")))?;
-            }
-            stream
-                .finish()
-                .await
-                .map_err(|e| RequestError::http(format!("H3 finish failed: {e}")))?;
-
+            let mut stream = self.start_request(config).await?;
             let response = stream
                 .recv_response()
                 .await
@@ -330,10 +321,83 @@ impl H3QuinnConnection {
             .await
             .map_err(|_| RequestError::timeout("Request timed out"))?
     }
+
+    /// `--bad-slow-read`: after the response head the stream is not read,
+    /// so quinn gives no more flow-control credit (on a connection with a
+    /// small stream window, see `ConnectOptions`): `pause` for a while, then
+    /// the body is read on. `stall` waits for the request timeout: reading
+    /// is the only way h3 shows whether the server reset the stream, and
+    /// reading opens the window.
+    pub async fn send_slow_read(
+        &mut self,
+        config: &RequestConfig,
+        action: BadAction,
+    ) -> Result<BadOutcome, RequestError> {
+        let (pause, mode) = action.slow_read();
+        let fut = async {
+            let mut stream = self.start_request(config).await?;
+            stream
+                .recv_response()
+                .await
+                .map_err(|e| RequestError::http(format!("H3 recv response failed: {e}")))?;
+            if mode == SlowReadMode::Stall {
+                std::future::pending::<()>().await;
+            }
+            tokio::time::sleep(pause).await;
+            loop {
+                match stream.recv_data().await {
+                    Ok(Some(..)) => {}
+                    Ok(None) => return Ok(BadOutcome::Completed),
+                    Err(e) => {
+                        tracing::debug!("slow read ended by the server: {e}");
+                        return Ok(BadOutcome::EndedByServer);
+                    }
+                }
+            }
+        };
+
+        tokio::time::timeout(config.request_timeout, fut)
+            .await
+            .map_err(|_| RequestError::timeout("Request timed out"))?
+    }
+
+    /// Opens a stream for a request with a fault, sends the request and
+    /// finishes it.
+    async fn start_request(
+        &mut self,
+        config: &RequestConfig,
+    ) -> Result<
+        h3::client::RequestStream<h3_quinn::BidiStream<bytes::Bytes>, bytes::Bytes>,
+        RequestError,
+    > {
+        self.prepare_request_template(config);
+        let request = self
+            .request_template
+            .clone()
+            .expect("h3 request template should be prepared");
+        let mut stream = self
+            .send_request
+            .send_request(request)
+            .await
+            .map_err(|e| RequestError::http(format!("H3 send failed: {e}")))?;
+        if let Some(body) = self.request_body.clone() {
+            stream
+                .send_data(body)
+                .await
+                .map_err(|e| RequestError::http(format!("H3 body send failed: {e}")))?;
+        }
+        stream
+            .finish()
+            .await
+            .map_err(|e| RequestError::http(format!("H3 finish failed: {e}")))?;
+        Ok(stream)
+    }
 }
 
 pub struct H3QuinnFactory {
     quinn_config: quinn::ClientConfig,
+    /// `quinn_config` with small stream windows (`ConnectOptions`).
+    small_window_config: quinn::ClientConfig,
     server_addrs: Vec<SocketAddr>,
     server_name: String,
     connect_timeout: Duration,
@@ -347,6 +411,10 @@ impl H3QuinnFactory {
         connect_timeout: Duration,
     ) -> Self {
         Self {
+            small_window_config: tls::quinn_config_with_stream_window(
+                &quinn_config,
+                SLOW_READ_STREAM_WINDOW,
+            ),
             quinn_config,
             server_addrs,
             server_name,
@@ -369,11 +437,14 @@ impl H3QuinnFactory {
         ))
     }
 
-    pub async fn connect(&self) -> Result<H3QuinnConnection, RequestError> {
+    pub async fn connect(
+        &self,
+        options: ConnectOptions,
+    ) -> Result<H3QuinnConnection, RequestError> {
         let mut last_connect_error: Option<RequestError> = None;
 
         for &server_addr in &self.server_addrs {
-            match self.connect_single(server_addr).await {
+            match self.connect_single(server_addr, options).await {
                 Ok(conn) => return Ok(conn),
                 Err(e) => {
                     if matches!(e.class, ErrorClass::Connect | ErrorClass::Timeout) {
@@ -392,6 +463,7 @@ impl H3QuinnFactory {
     async fn connect_single(
         &self,
         server_addr: SocketAddr,
+        options: ConnectOptions,
     ) -> Result<H3QuinnConnection, RequestError> {
         // Create a UDP socket with enlarged send/receive buffers to reduce
         // kernel drops under high-throughput QUIC workloads.
@@ -419,7 +491,11 @@ impl H3QuinnFactory {
             runtime,
         )
         .map_err(|e| RequestError::connect(format!("Failed to create QUIC endpoint: {e}")))?;
-        endpoint.set_default_client_config(self.quinn_config.clone());
+        endpoint.set_default_client_config(if options.small_receive_buffers {
+            self.small_window_config.clone()
+        } else {
+            self.quinn_config.clone()
+        });
 
         let connecting = endpoint
             .connect(server_addr, &self.server_name)

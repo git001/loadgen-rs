@@ -9,10 +9,10 @@ use tokio_rustls::TlsConnector;
 use tokio_rustls::client::TlsStream;
 
 use super::{
-    IpVersion, RequestConfig, RequestError, RequestResult, Retry, TlsInfo,
-    maybe_enable_tcp_quickack, tls_info_from_rustls_conn,
+    ConnectOptions, IpVersion, RequestConfig, RequestError, RequestResult, Retry,
+    SLOW_READ_TCP_RCVBUF, TlsInfo, maybe_enable_tcp_quickack, tls_info_from_rustls_conn,
 };
-use crate::bad::{BadAction, BadOutcome};
+use crate::bad::{BadAction, BadOutcome, SlowReadMode};
 use crate::metrics::ErrorClass;
 
 #[derive(Debug)]
@@ -216,6 +216,99 @@ impl H1RawConnection {
             .await
             .map_err(|_| RequestError::timeout("Request timed out"))?;
         self.finish(result, waited, config)
+    }
+
+    /// `--bad-slow-read`: after the response head the socket is not read
+    /// (on a connection with a small `SO_RCVBUF`, see `ConnectOptions`):
+    /// `pause` for a while, then the body is read on; `stall` until the
+    /// server closes the connection (or the request timeout). Either way
+    /// the server may end it meanwhile.
+    pub async fn send_slow_read(
+        &mut self,
+        config: &RequestConfig,
+        action: BadAction,
+    ) -> Result<BadOutcome, RequestError> {
+        self.prepare_request_template(config);
+        let (pause, mode) = action.slow_read();
+        let start = Instant::now();
+        let waited = self.waited;
+        self.response_seen = false;
+
+        let fut = async {
+            self.write_request(config).await?;
+            let head = self.read_response_head(start).await?;
+            if mode == SlowReadMode::Stall {
+                self.wait_for_close().await?;
+                self.close();
+                return Ok(BadOutcome::EndedByServer);
+            }
+            tokio::time::sleep(pause).await;
+            match self.read_body(config, &head).await {
+                Ok(()) => {
+                    if head.close {
+                        self.close();
+                    }
+                    Ok(BadOutcome::Completed)
+                }
+                Err(e) => {
+                    tracing::debug!("slow read ended by the server: {e}");
+                    self.close();
+                    Ok(BadOutcome::EndedByServer)
+                }
+            }
+        };
+
+        let result = tokio::time::timeout(config.request_timeout, fut)
+            .await
+            .map_err(|_| RequestError::timeout("Request timed out"))?;
+        self.finish(result, waited, config)
+    }
+
+    /// Reads the body the head announces (for requests with a fault; the
+    /// normal path reads it in `send_request`).
+    async fn read_body(
+        &mut self,
+        config: &RequestConfig,
+        head: &ResponseHead,
+    ) -> Result<(), RequestError> {
+        let has_no_body = config.method == http::Method::HEAD
+            || head.status / 100 == 1
+            || head.status == 204
+            || head.status == 304;
+        if has_no_body {
+            return Ok(());
+        }
+        if let Some(len) = head.content_length {
+            self.read_content_length_body(len as usize, false).await?;
+        } else if head.chunked {
+            self.read_chunked_body(false).await?;
+        } else {
+            self.read_to_eof_body(false).await?;
+            self.close();
+        }
+        Ok(())
+    }
+
+    /// Waits, without reading, until the server closes the connection (FIN
+    /// or RST); unread data stays in the socket.
+    async fn wait_for_close(&self) -> Result<(), RequestError> {
+        let tcp = match self.stream.as_ref() {
+            Some(IoStream::Plain(s)) => s,
+            Some(IoStream::Tls(s)) => s.get_ref().0,
+            None => return Ok(()),
+        };
+        loop {
+            let ready = tcp
+                .ready(tokio::io::Interest::READABLE)
+                .await
+                .map_err(classify_io_error)?;
+            if ready.is_read_closed() || ready.is_error() {
+                return Ok(());
+            }
+            // data waits (it is not read): readiness stays set, so look
+            // again later instead of spinning
+            tokio::time::sleep(STALL_POLL).await;
+        }
     }
 
     /// Writes the request head and body.
@@ -566,6 +659,9 @@ impl H1RawConnection {
     }
 }
 
+/// How often a stalled read looks whether the server closed.
+const STALL_POLL: Duration = Duration::from_millis(50);
+
 /// Size of the per-connection read buffer (`scratch`).
 const READ_CHUNK: usize = 16 * 1024;
 
@@ -652,9 +748,13 @@ impl H1RawFactory {
         })
     }
 
-    pub async fn connect(&self) -> Result<H1RawConnection, RequestError> {
+    pub async fn connect(&self, options: ConnectOptions) -> Result<H1RawConnection, RequestError> {
+        let recv_buffer = options
+            .small_receive_buffers
+            .then_some(SLOW_READ_TCP_RCVBUF);
         let (tcp, remote_addr) =
-            connect_tcp_with_fallback(&self.server_addrs, self.connect_timeout).await?;
+            connect_tcp_with_fallback(&self.server_addrs, self.connect_timeout, recv_buffer)
+                .await?;
         if let Err(e) = tcp.set_nodelay(true) {
             // without TCP_NODELAY, Nagle delays small writes: latencies skew
             tracing::warn!("Failed to set TCP_NODELAY: {e}");
@@ -696,6 +796,7 @@ impl H1RawFactory {
 async fn connect_tcp_with_fallback(
     server_addrs: &[SocketAddr],
     connect_timeout: Duration,
+    recv_buffer: Option<u32>,
 ) -> Result<(TcpStream, SocketAddr), RequestError> {
     let mut last_error: Option<RequestError> = None;
 
@@ -710,6 +811,13 @@ async fn connect_tcp_with_fallback(
             SocketAddr::V4(_) => SocketAddr::from(([0, 0, 0, 0], 0)),
             SocketAddr::V6(_) => SocketAddr::from(([0u16; 8], 0)),
         };
+
+        // before connect, so the window the server sees is small too
+        if let Some(size) = recv_buffer {
+            socket
+                .set_recv_buffer_size(size)
+                .map_err(classify_io_error)?;
+        }
 
         if let Err(e) = socket.bind(local_bind_addr) {
             last_error = Some(classify_io_error(e));

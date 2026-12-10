@@ -216,6 +216,9 @@ loadgen-rs -n 100 -c 4 -k --alpn-list=h2 https://self-signed.example.com/
 | `--metrics-sample <N>` | Record latency/TTFB for every Nth success (1 = all) | 1 |
 | `--bad-cancel <RATE>` | Badly behaving clients: cancel this share of requests in the response (H1 close, H2 `RST_STREAM(CANCEL)`, H3 `STOP_SENDING`); see below | — |
 | `--bad-cancel-after <BYTES>` | Cancel after this many body bytes (0 = right after the head) | random inside the body |
+| `--bad-slow-read <RATE>` | Badly behaving clients: stop reading this share of responses after the head (see below) | — |
+| `--bad-slow-read-for <dur>` | How long a slow read stops (`pause` mode) | 2s |
+| `--bad-slow-read-mode <pause\|stall>` | `pause`: read on after the pause; `stall`: never read again | pause |
 | `--bad-share <FRAC>` | Share of the clients (connections) that behave badly | 1.0 |
 | `--seed <N>` | Seed for the faults | random, reported |
 
@@ -243,8 +246,22 @@ Faults:
   both keep the connection for further
   requests. HTTP/1.1: the connection is closed (RST when unread data is left) and the next
   request connects anew.
-- Planned: `--bad-slow-read`, `--bad-slow-send`, `--bad-body`, `--bad-drop` (accepted, but fail
-  at start as not implemented yet).
+- `--bad-slow-read RATE`: after the response head the client stops reading: HTTP/2 sends no
+  `WINDOW_UPDATE` for the stream, HTTP/3 gives no flow-control credit, HTTP/1.1 does not
+  read the socket. So that the server notices, the connections of bad clients get small
+  receive buffers while `--bad-slow-read` is set (HTTP/1.1 `SO_RCVBUF` 4 KiB, HTTP/2 and
+  HTTP/3 stream windows 64 KiB instead of 1 GiB); all their requests are slower then.
+  - `--bad-slow-read-mode pause` (default): reading goes on after `--bad-slow-read-for` (must
+    be shorter than `--request-timeout`); a complete response counts as `completed`, a
+    server that ends it (reset, close) as `ended_by_server`.
+  - `stall`: never read again; it ends when the server ends it (`ended_by_server`), else at
+    `--request-timeout` (`unexpected`, reason `slow_read.timeout`). Seen without reading:
+    HTTP/2 a stream reset or GOAWAY; HTTP/1.1 only an abortive close (RST), as a graceful
+    close (FIN) waits behind the unsent data; HTTP/3 nothing (reading is the only way h3
+    shows a reset, and it would open the window), so an HTTP/3 stall always ends at the
+    request timeout.
+- Planned: `--bad-slow-send`, `--bad-body`, `--bad-drop` (accepted, but fail at start as not
+  implemented yet).
 
 Report fields, only with `--bad-<name>` options:
 

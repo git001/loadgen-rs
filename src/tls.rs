@@ -72,12 +72,30 @@ pub fn build_quinn_client_config(
         .context("Invalid QUIC TLS config")?;
     let mut client_config = quinn::ClientConfig::new(Arc::new(quic_config));
 
-    // QUIC transport defaults tuned for high-throughput benchmarking.
+    client_config.transport_config(Arc::new(quinn_transport(1 << 30)));
+
+    Ok(client_config)
+}
+
+/// `config` with a smaller receive window per stream (for clients of
+/// `--bad-slow-read`, so the server notices when they stop reading).
+pub fn quinn_config_with_stream_window(
+    config: &quinn::ClientConfig,
+    stream_window: u32,
+) -> quinn::ClientConfig {
+    let mut config = config.clone();
+    config.transport_config(Arc::new(quinn_transport(stream_window)));
+    config
+}
+
+/// QUIC transport defaults tuned for high-throughput benchmarking; the
+/// stream receive window as given.
+fn quinn_transport(stream_window: u32) -> quinn::TransportConfig {
     let mut transport = quinn::TransportConfig::default();
     transport.max_concurrent_bidi_streams(quinn::VarInt::from_u32(1024));
     transport.max_concurrent_uni_streams(quinn::VarInt::from_u32(256));
-    // Match h2load's 1 GB stream/connection windows (2^30 - 1).
-    transport.stream_receive_window(quinn::VarInt::from_u32(1 << 30));
+    // h2load's 1 GB stream/connection windows (2^30 - 1) by default
+    transport.stream_receive_window(quinn::VarInt::from_u32(stream_window));
     transport.receive_window(quinn::VarInt::from_u32(1 << 30));
     transport.send_window(1 << 30);
     transport.send_fairness(false);
@@ -92,9 +110,7 @@ pub fn build_quinn_client_config(
         quinn::IdleTimeout::try_from(std::time::Duration::from_secs(30)).unwrap(),
     ));
     transport.keep_alive_interval(Some(std::time::Duration::from_secs(5)));
-    client_config.transport_config(Arc::new(transport));
-
-    Ok(client_config)
+    transport
 }
 
 fn load_custom_ca_into_store(root_store: &mut rustls::RootCertStore, path: &Path) -> Result<usize> {

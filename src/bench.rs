@@ -151,7 +151,12 @@ pub fn run_from_config(config: BenchConfig) -> Result<RunReport> {
 
     let bad = config
         .bad
-        .validate(protocol, &method, body.is_some())?
+        .validate(
+            protocol,
+            &method,
+            body.is_some(),
+            duration_from_secs("request_timeout_s", config.request_timeout_s)?,
+        )?
         .map(Arc::new);
 
     let request_config = Arc::new(RequestConfig {

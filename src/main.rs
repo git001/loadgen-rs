@@ -60,7 +60,7 @@ async fn async_main(cli: Cli, protocol: Protocol, url: http::Uri) -> Result<()> 
     let body = cli.request_body()?.map(Bytes::from);
     let bad = cli
         .bad
-        .validate(protocol, &method, body.is_some())?
+        .validate(protocol, &method, body.is_some(), cli.request_timeout)?
         .map(Arc::new);
     if let Some(bad) = &bad {
         tracing::info!(

@@ -9,7 +9,8 @@ use futures_util::stream::{FuturesUnordered, StreamExt};
 
 use crate::bad::{BadAction, BadConfig, BadKind, BadOutcome, BadSummary, LanePlan};
 use crate::driver::{
-    Connection, ConnectionFactory, RequestConfig, RequestError, RequestResult, Retry,
+    ConnectOptions, Connection, ConnectionFactory, RequestConfig, RequestError, RequestResult,
+    Retry,
 };
 use crate::metrics::{ErrorClass, WorkerMetrics, add_histogram};
 
@@ -243,10 +244,26 @@ async fn run_worker_eventloop(
     let mut worker_metrics = WorkerMetrics::new();
     let is_h3 = matches!(factory.as_ref(), ConnectionFactory::H3(_));
 
+    // global index of the worker's first client
+    let worker_client_base = worker_lane_base / lanes_per_client.max(1);
+    let connect_options = |client: usize| ConnectOptions {
+        small_receive_buffers: bad
+            .as_deref()
+            .is_some_and(|cfg| cfg.slows_reads(worker_client_base + client)),
+    };
+
     if is_h3 {
         let mut conns: Vec<Option<Connection>> = Vec::with_capacity(worker_clients);
-        for _ in 0..worker_clients {
-            conns.push(timed_connect(&factory, &config, &mut worker_metrics).await);
+        for client in 0..worker_clients {
+            conns.push(
+                timed_connect(
+                    &factory,
+                    &config,
+                    &mut worker_metrics,
+                    connect_options(client),
+                )
+                .await,
+            );
         }
 
         start_barrier.wait();
@@ -279,8 +296,15 @@ async fn run_worker_eventloop(
     let mut conns: Vec<Option<Connection>> =
         Vec::with_capacity(worker_clients.saturating_mul(lanes_per_client));
 
-    for _ in 0..worker_clients {
-        match timed_connect(&factory, &config, &mut worker_metrics).await {
+    for client in 0..worker_clients {
+        match timed_connect(
+            &factory,
+            &config,
+            &mut worker_metrics,
+            connect_options(client),
+        )
+        .await
+        {
             Some(conn) => {
                 conns.push(Some(conn));
                 for _ in 1..lanes_per_client {
@@ -361,6 +385,10 @@ async fn run_worker_loop_h3(
     for (client_idx, conn) in conns.into_iter().enumerate() {
         let plan = plans.next();
         let summary = bad.map(BadConfig::new_summary);
+        let connect = ConnectOptions {
+            small_receive_buffers: bad
+                .is_some_and(|cfg| cfg.slows_reads(worker_client_base + client_idx)),
+        };
         let factory = factory.clone();
         let config = config.clone();
         let budget = budget.clone();
@@ -386,6 +414,7 @@ async fn run_worker_loop_h3(
             started_at,
             plan,
             summary,
+            connect,
         ));
     }
 
@@ -414,6 +443,7 @@ async fn run_h3_client_actor(
     started_at: Instant,
     mut plan: Option<LanePlan>,
     summary: Option<BadSummary>,
+    connect: ConnectOptions,
 ) -> WorkerMetrics {
     let mut metrics = WorkerMetrics::new();
     metrics.bad = summary.map(Box::new);
@@ -476,7 +506,7 @@ async fn run_h3_client_actor(
             // used its share of -n, as on H1/H2 (else -n never runs out)
             if conn.is_none() {
                 let connect_start = Instant::now();
-                match factory.create_connection().await {
+                match factory.create_connection(connect).await {
                     Ok(mut c) => {
                         c.prepare_request_template(&config);
                         let connect_us = connect_start.elapsed().as_micros() as u64;
@@ -797,6 +827,7 @@ async fn run_lane_once(
     measuring: bool,
     mut conn: Option<Connection>,
     bad: Option<BadAction>,
+    connect: ConnectOptions,
 ) -> LaneCompletion {
     let mut connect_us = None;
     let mut connect_addr = None;
@@ -813,7 +844,7 @@ async fn run_lane_once(
     let result = loop {
         if conn.is_none() {
             let connect_start = Instant::now();
-            match factory.create_connection().await {
+            match factory.create_connection(connect).await {
                 Ok(mut c) => {
                     c.prepare_request_template(&config);
                     connect_us = Some(connect_start.elapsed().as_micros() as u64);
@@ -888,13 +919,20 @@ async fn run_worker_loop(
     bad: Option<&BadConfig>,
 ) -> WorkerMetrics {
     let lane_count = conns.len();
+    let lanes_per_client = lanes_per_client.max(1);
+    // connection options per lane: those of its client
+    let lane_connect: Vec<ConnectOptions> = (0..lane_count)
+        .map(|idx| ConnectOptions {
+            small_receive_buffers: bad
+                .is_some_and(|cfg| cfg.slows_reads((worker_lane_base + idx) / lanes_per_client)),
+        })
+        .collect();
     // None without --bad-<name>: one branch per request
     let mut lane_plans: Option<Vec<LanePlan>> =
         bad.map(|cfg| cfg.lane_plans(worker_lane_base, lane_count, lanes_per_client));
     worker_metrics.bad = bad.map(|cfg| Box::new(cfg.new_summary()));
     let mut lane_busy = vec![false; lane_count];
     let mut lane_retry_at = vec![Instant::now(); lane_count];
-    let lanes_per_client = lanes_per_client.max(1);
     let worker_clients = lane_count.div_ceil(lanes_per_client);
     let mut rps_pacers = rps_per_client.map(|rate| {
         (0..worker_clients)
@@ -991,6 +1029,7 @@ async fn run_worker_loop(
                 measuring,
                 lane_conn,
                 fault,
+                lane_connect[lane_idx],
             ));
             scheduled_any = true;
             if tail_friendly {
@@ -1128,9 +1167,10 @@ async fn timed_connect(
     factory: &ConnectionFactory,
     config: &RequestConfig,
     metrics: &mut WorkerMetrics,
+    options: ConnectOptions,
 ) -> Option<Connection> {
     let connect_start = Instant::now();
-    match factory.create_connection().await {
+    match factory.create_connection(options).await {
         Ok(conn) => {
             let connect_us = connect_start.elapsed().as_micros() as u64;
             metrics.record_connect(connect_us, Some(conn.remote_addr()));

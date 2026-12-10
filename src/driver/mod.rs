@@ -109,6 +109,22 @@ impl RequestError {
     }
 }
 
+/// Options of one connection.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct ConnectOptions {
+    /// Small receive buffers, for clients of `--bad-slow-read`, so that the
+    /// server notices when they stop reading: HTTP/1.1 `SO_RCVBUF`
+    /// (`SLOW_READ_TCP_RCVBUF`), HTTP/2 and HTTP/3 stream windows
+    /// (`SLOW_READ_STREAM_WINDOW`) instead of 1 GiB.
+    pub small_receive_buffers: bool,
+}
+
+/// `SO_RCVBUF` of an HTTP/1.1 connection with small receive buffers.
+pub const SLOW_READ_TCP_RCVBUF: u32 = 4 * 1024;
+/// Stream receive window of an HTTP/2 or HTTP/3 connection with small
+/// receive buffers.
+pub const SLOW_READ_STREAM_WINDOW: u32 = 64 * 1024;
+
 /// Configuration passed to each driver/connection.
 #[derive(Debug, Clone)]
 pub struct RequestConfig {
@@ -272,7 +288,10 @@ impl Connection {
             (Connection::H1Raw(c), BadKind::Cancel) => c.send_cancel(config, action).await,
             (Connection::H2(c), BadKind::Cancel) => c.send_cancel(config, action).await,
             (Connection::H3(c), BadKind::Cancel) => c.send_cancel(config, action).await,
-            (_, BadKind::SlowRead | BadKind::SlowSend | BadKind::Body(..) | BadKind::Drop(..)) => {
+            (Connection::H1Raw(c), BadKind::SlowRead) => c.send_slow_read(config, action).await,
+            (Connection::H2(c), BadKind::SlowRead) => c.send_slow_read(config, action).await,
+            (Connection::H3(c), BadKind::SlowRead) => c.send_slow_read(config, action).await,
+            (_, BadKind::SlowSend | BadKind::Body(..) | BadKind::Drop(..)) => {
                 Err(RequestError::http(format!(
                     "fault {:?} is not built for this protocol",
                     action.kind
@@ -298,11 +317,14 @@ impl ConnectionFactory {
         }
     }
 
-    pub async fn create_connection(&self) -> Result<Connection, RequestError> {
+    pub async fn create_connection(
+        &self,
+        options: ConnectOptions,
+    ) -> Result<Connection, RequestError> {
         match self {
-            ConnectionFactory::H1Raw(f) => f.connect().await.map(Connection::H1Raw),
-            ConnectionFactory::H2(f) => f.connect().await.map(Connection::H2),
-            ConnectionFactory::H3(f) => f.connect().await.map(Connection::H3),
+            ConnectionFactory::H1Raw(f) => f.connect(options).await.map(Connection::H1Raw),
+            ConnectionFactory::H2(f) => f.connect(options).await.map(Connection::H2),
+            ConnectionFactory::H3(f) => f.connect(options).await.map(Connection::H3),
         }
     }
 }

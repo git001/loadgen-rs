@@ -25,6 +25,7 @@ use crate::metrics::ErrorClass;
 /// Largest `--bad-cancel-after`: 1 TiB.
 const CANCEL_AFTER_MAX: u64 = 1 << 40;
 const SLOW_READ_FOR_MIN_S: f64 = 0.001;
+const SLOW_READ_FOR_DEFAULT: Duration = Duration::from_secs(2);
 const SLOW_READ_FOR_MAX_S: f64 = 3600.0;
 const SLOW_SEND_PIECE_MAX: u32 = 16 * 1024;
 const SLOW_SEND_GAP_MIN_S: f64 = 0.001;
@@ -229,15 +230,15 @@ impl BadKind {
     /// Faults built for HTTP/3 too.
     fn on_h3(self) -> bool {
         match self {
-            BadKind::Cancel => true,
-            BadKind::SlowRead | BadKind::SlowSend | BadKind::Body(..) | BadKind::Drop(..) => false,
+            BadKind::Cancel | BadKind::SlowRead => true,
+            BadKind::SlowSend | BadKind::Body(..) | BadKind::Drop(..) => false,
         }
     }
 
     fn implemented(self) -> bool {
         match self {
-            BadKind::Cancel => true,
-            BadKind::SlowRead | BadKind::SlowSend | BadKind::Body(..) | BadKind::Drop(..) => false,
+            BadKind::Cancel | BadKind::SlowRead => true,
+            BadKind::SlowSend | BadKind::Body(..) | BadKind::Drop(..) => false,
         }
     }
 }
@@ -249,7 +250,15 @@ pub struct BadConfig {
     pub share: f64,
     /// The configured faults with their rates (> 0 or given as 0).
     kinds: Vec<(BadKind, f64)>,
+    params: FaultParams,
+}
+
+/// The options of the faults, as each disturbed request needs them.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct FaultParams {
     cancel_after: Option<u64>,
+    slow_read_for: Duration,
+    slow_read_mode: SlowReadMode,
 }
 
 /// What a disturbed request does: its fault and what it needs.
@@ -258,15 +267,20 @@ pub struct BadAction {
     pub kind: BadKind,
     /// Random value of this request (e.g. where to cancel).
     random: u64,
-    cancel_after: Option<u64>,
+    params: FaultParams,
 }
 
 impl BadAction {
+    /// `slow-read`: how long reading stops, and whether it goes on after.
+    pub fn slow_read(&self) -> (Duration, SlowReadMode) {
+        (self.params.slow_read_for, self.params.slow_read_mode)
+    }
+
     /// `cancel`: body bytes to read before cancelling. `--bad-cancel-after`,
     /// else random below the announced body length (so it cancels inside
     /// the body), else random below 16 KiB.
     pub fn cancel_after(&self, content_length: Option<u64>) -> u64 {
-        match (self.cancel_after, content_length) {
+        match (self.params.cancel_after, content_length) {
             (Some(after), _) => after,
             (None, Some(0)) => 0,
             (None, Some(len)) => self.random % len,
@@ -280,9 +294,11 @@ impl BadAction {
 pub enum BadOutcome {
     /// The fault was done as planned.
     Done,
-    /// The response came complete before the fault could act (e.g. a body
-    /// shorter than where to cancel).
+    /// The response came complete (before the fault could act, e.g. a body
+    /// shorter than where to cancel, or after a slow read).
     Completed,
+    /// The server ended it: closed the connection, reset the stream.
+    EndedByServer,
 }
 
 impl BadArgs {
@@ -292,6 +308,7 @@ impl BadArgs {
         protocol: Protocol,
         method: &http::Method,
         has_body: bool,
+        request_timeout: Duration,
     ) -> Result<Option<BadConfig>> {
         let rates = [
             ("--bad-cancel", self.bad_cancel),
@@ -402,6 +419,18 @@ impl BadArgs {
                 SLOW_READ_FOR_MAX_S
             );
         }
+        let slow_read_for = self
+            .bad_slow_read_for
+            .map_or(SLOW_READ_FOR_DEFAULT, Duration::from_secs_f64);
+        let slow_read_mode = self.bad_slow_read_mode.unwrap_or_default();
+        if self.bad_slow_read.is_some()
+            && slow_read_mode == SlowReadMode::Pause
+            && slow_read_for >= request_timeout
+        {
+            bail!(
+                "--bad-slow-read-for ({slow_read_for:?}) must be shorter than --request-timeout ({request_timeout:?})"
+            );
+        }
         if let Some(piece) = self.bad_slow_send_piece
             && !(1..=SLOW_SEND_PIECE_MAX).contains(&piece)
         {
@@ -464,7 +493,11 @@ impl BadArgs {
             seed: self.seed.unwrap_or_else(random_seed),
             share,
             kinds,
-            cancel_after: self.bad_cancel_after,
+            params: FaultParams {
+                cancel_after: self.bad_cancel_after,
+                slow_read_for,
+                slow_read_mode,
+            },
         }))
     }
 }
@@ -535,10 +568,19 @@ impl BadConfig {
                     seed: mix(self.seed ^ mix(lane)),
                     index: 0,
                     cumulative: cumulative.clone(),
-                    cancel_after: self.cancel_after,
+                    params: self.params,
                 }
             })
             .collect()
+    }
+
+    /// Whether client `client` (global index) reads slowly at times
+    /// (`--bad-slow-read`): its connections get small receive buffers.
+    pub fn slows_reads(&self, client: usize) -> bool {
+        self.kinds
+            .iter()
+            .any(|(kind, _)| *kind == BadKind::SlowRead)
+            && client_is_bad(client as u64, self.share)
     }
 
     /// Empty counters for the configured faults (so they show `sent: 0`).
@@ -564,7 +606,7 @@ pub struct LanePlan {
     index: u64,
     /// The faults with their cumulative rates.
     cumulative: Vec<(BadKind, f64)>,
-    cancel_after: Option<u64>,
+    params: FaultParams,
 }
 
 impl LanePlan {
@@ -590,7 +632,7 @@ impl LanePlan {
         Some(BadAction {
             kind,
             random: rng.next_u64(),
-            cancel_after: self.cancel_after,
+            params: self.params,
         })
     }
 }
@@ -723,6 +765,7 @@ impl BadSummary {
         match outcome {
             Ok(BadOutcome::Done) => {}
             Ok(BadOutcome::Completed) => counts.completed += 1,
+            Ok(BadOutcome::EndedByServer) => counts.ended_by_server += 1,
             Err(class) => {
                 counts.unexpected += 1;
                 let reason = match class {
@@ -768,7 +811,7 @@ mod tests {
     }
 
     fn check(list: &[&str], protocol: Protocol) -> Result<Option<BadConfig>> {
-        args(list).validate(protocol, &http::Method::GET, false)
+        args(list).validate(protocol, &http::Method::GET, false, Duration::from_secs(30))
     }
 
     fn config(seed: u64, share: f64, kinds: Vec<(BadKind, f64)>) -> BadConfig {
@@ -776,7 +819,11 @@ mod tests {
             seed,
             share,
             kinds,
-            cancel_after: None,
+            params: FaultParams {
+                cancel_after: None,
+                slow_read_for: SLOW_READ_FOR_DEFAULT,
+                slow_read_mode: SlowReadMode::Pause,
+            },
         }
     }
 
@@ -833,6 +880,7 @@ mod tests {
             Protocol::H1,
             &http::Method::POST,
             true,
+            Duration::from_secs(30),
         );
         assert!(
             early_end
@@ -849,11 +897,66 @@ mod tests {
     }
 
     #[test]
+    fn slow_read_options() {
+        let cfg = check(
+            &[
+                "--bad-slow-read",
+                "0.5",
+                "--bad-slow-read-for",
+                "1500ms",
+                "--bad-share",
+                "0.5",
+            ],
+            Protocol::H3,
+        )
+        .expect("valid")
+        .expect("configured");
+        assert_eq!(
+            cfg.params.slow_read_for,
+            Duration::from_millis(1500),
+            "{cfg:?}"
+        );
+        assert_eq!(cfg.params.slow_read_mode, SlowReadMode::Pause);
+        // only the bad clients get small receive buffers
+        assert!(!cfg.slows_reads(0));
+        assert!(cfg.slows_reads(1));
+        let cancel_only = check(&["--bad-cancel", "1"], Protocol::H1)
+            .expect("valid")
+            .expect("configured");
+        assert!(!cancel_only.slows_reads(1));
+
+        let too_long = args(&["--bad-slow-read", "0.1", "--bad-slow-read-for", "30s"]).validate(
+            Protocol::H2,
+            &http::Method::GET,
+            false,
+            Duration::from_secs(30),
+        );
+        assert!(
+            too_long
+                .expect_err("start error")
+                .to_string()
+                .contains("shorter than --request-timeout")
+        );
+        // a stall waits for the server or the request timeout
+        assert!(
+            check(
+                &["--bad-slow-read", "0.1", "--bad-slow-read-mode", "stall"],
+                Protocol::H2
+            )
+            .is_ok()
+        );
+    }
+
+    #[test]
     fn cancel_point() {
         let action = |after, random| BadAction {
             kind: BadKind::Cancel,
             random,
-            cancel_after: after,
+            params: FaultParams {
+                cancel_after: after,
+                slow_read_for: SLOW_READ_FOR_DEFAULT,
+                slow_read_mode: SlowReadMode::Pause,
+            },
         };
         assert_eq!(action(Some(5), 99).cancel_after(Some(3)), 5);
         assert_eq!(action(None, 99).cancel_after(Some(10)), 9);
