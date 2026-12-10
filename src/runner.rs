@@ -434,6 +434,25 @@ async fn run_h3_client_actor(
             let measuring = elapsed >= measure_starts_in;
             maybe_activate_pacer(&mut rps_pacer, &mut rps_pacer_active, measuring, now);
 
+            if measuring && !is_duration_mode && budget.load(Ordering::Relaxed) == 0 {
+                break;
+            }
+            if measuring
+                && let Some(pacer) = rps_pacer.as_mut()
+                && !pacer.try_acquire(now)
+            {
+                rps_blocked = true;
+                break;
+            }
+            if measuring && !is_duration_mode && !try_take_budget(&budget) {
+                break;
+            }
+            if measuring {
+                metrics.requests_started += 1;
+            }
+
+            // after the budget: a failed connect is a failed request that
+            // used its share of -n, as on H1/H2 (else -n never runs out)
             if conn.is_none() {
                 let connect_start = Instant::now();
                 match factory.create_connection().await {
@@ -457,23 +476,6 @@ async fn run_h3_client_actor(
                         break;
                     }
                 }
-            }
-
-            if measuring && !is_duration_mode && budget.load(Ordering::Relaxed) == 0 {
-                break;
-            }
-            if measuring
-                && let Some(pacer) = rps_pacer.as_mut()
-                && !pacer.try_acquire(now)
-            {
-                rps_blocked = true;
-                break;
-            }
-            if measuring && !is_duration_mode && !try_take_budget(&budget) {
-                break;
-            }
-            if measuring {
-                metrics.requests_started += 1;
             }
 
             let lane_conn = if conn.is_some() {
@@ -1008,8 +1010,9 @@ async fn timed_connect(
             Some(conn)
         }
         Err(e) => {
-            tracing::error!("Failed to create connection: {e}");
-            metrics.record_error(e.class);
+            // no request was sent: not counted as a failed one. The lane
+            // connects again for its first request, which counts if it fails.
+            tracing::warn!("Failed to connect ahead of the run: {e}");
             None
         }
     }
