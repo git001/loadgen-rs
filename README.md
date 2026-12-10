@@ -226,6 +226,8 @@ loadgen-rs -n 100 -c 4 -k --alpn-list=h2 https://self-signed.example.com/
 | `--bad-slow-send-part <head\|body>` | Which part goes slowly (HTTP/2, HTTP/3: body only) | head |
 | `--bad-body <RATE>` | Badly behaving clients: send this share of requests with a wrong body (needs `--data`/`--data-file` and e.g. `--method POST`; see below) | — |
 | `--bad-body-mode <short\|long\|abort\|early-end>` | How the body is wrong | short |
+| `--bad-drop <RATE>` | Badly behaving clients: drop the connection within this share of requests (see below) | — |
+| `--bad-drop-mode <close\|reset>` | `close` (FIN; HTTP/3 CONNECTION_CLOSE) or `reset` (RST; HTTP/3 vanishes silently) | close |
 | `--bad-share <FRAC>` | Share of the clients (connections) that behave badly | 1.0 |
 | `--seed <N>` | Seed for the faults | random, reported |
 
@@ -287,7 +289,16 @@ Faults:
   server may wait for the whole slow request: its answer below 400 counts as `completed`;
   400 and above (e.g. 408), a reset or a close as `ended_by_server`; the request timeout as
   `unexpected` (`slow_send.timeout`). The HTTP/1.1 connection is closed after each.
-- Planned: `--bad-drop` (accepted, but fails at start as not implemented yet).
+- `--bad-drop RATE` with `--bad-drop-mode close|reset`: the connection is dropped at a point
+  drawn evenly per request: `before_head`, `in_head` (HTTP/1.1: half the head sent),
+  `after_head` (request sent; HTTP/2 and HTTP/3 wait 1 ms for it to go out), `in_response`
+  (after the response head), and for TLS over TCP `in_handshake` (a new connection sends half
+  a ClientHello; the lane's own connection stays). `close` sends FIN (HTTP/3:
+  CONNECTION_CLOSE with H3_NO_ERROR), `reset` RST (`SO_LINGER` 0; HTTP/3: the UDP socket is
+  swapped for one that sends nothing, so the server notices only by its idle timeout). The
+  point is counted in `bad.drop.<mode>.at`. On HTTP/2 and HTTP/3 the other requests of the
+  dropped connection fail with it: they count as `collateral` (and in `bad_total`), not as
+  errors.
 
 Report fields, only with `--bad-<name>` options:
 
@@ -295,7 +306,7 @@ Report fields, only with `--bad-<name>` options:
 {
   "seed": 1, "bad_share": 0.5, "bad_total": 71,
   "good": { "requests": 261, "ok": 261, "err_total": 0 },
-  "bad": { "cancel": { "sent": 71, "completed": 0, "ended_by_server": 0, "unexpected": 0 } },
+  "bad": { "cancel": { "sent": 71, "completed": 0, "ended_by_server": 0, "unexpected": 0, "collateral": 0 } },
   "unexpected_reasons": {}
 }
 ```

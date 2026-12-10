@@ -241,15 +241,21 @@ impl BadKind {
     /// Faults built for HTTP/3 too.
     fn on_h3(self) -> bool {
         match self {
-            BadKind::Cancel | BadKind::SlowRead | BadKind::SlowSend | BadKind::Body(..) => true,
-            BadKind::Drop(..) => false,
+            BadKind::Cancel
+            | BadKind::SlowRead
+            | BadKind::SlowSend
+            | BadKind::Body(..)
+            | BadKind::Drop(..) => true,
         }
     }
 
     fn implemented(self) -> bool {
         match self {
-            BadKind::Cancel | BadKind::SlowRead | BadKind::SlowSend | BadKind::Body(..) => true,
-            BadKind::Drop(..) => false,
+            BadKind::Cancel
+            | BadKind::SlowRead
+            | BadKind::SlowSend
+            | BadKind::Body(..)
+            | BadKind::Drop(..) => true,
         }
     }
 }
@@ -313,9 +319,52 @@ pub struct BadAction {
     /// Random value of this request (e.g. where to cancel).
     random: u64,
     params: FaultParams,
+    /// `drop`: where the connection is dropped (set by `with_drop_point`).
+    drop_at: DropPoint,
+}
+
+/// `drop`: the point in a request at which its connection is dropped.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DropPoint {
+    /// Before the request head is sent.
+    BeforeHead,
+    /// Within the request head (HTTP/1.1: half of it sent).
+    InHead,
+    /// After the request is sent, before the response.
+    AfterHead,
+    /// After the response head, within the body.
+    InResponse,
+    /// Within the TLS handshake of a new connection (half a ClientHello).
+    InHandshake,
+}
+
+impl DropPoint {
+    /// Its name in the report (`bad.drop.<mode>.at`).
+    pub fn key(self) -> &'static str {
+        match self {
+            DropPoint::BeforeHead => "before_head",
+            DropPoint::InHead => "in_head",
+            DropPoint::AfterHead => "after_head",
+            DropPoint::InResponse => "in_response",
+            DropPoint::InHandshake => "in_handshake",
+        }
+    }
 }
 
 impl BadAction {
+    /// `drop`: one of `points` (those the protocol has), drawn evenly.
+    pub fn with_drop_point(mut self, points: &[DropPoint]) -> Self {
+        if !points.is_empty() {
+            self.drop_at = points[(self.random % points.len() as u64) as usize];
+        }
+        self
+    }
+
+    /// `drop`: where to drop the connection.
+    pub fn drop_point(&self) -> DropPoint {
+        self.drop_at
+    }
+
     /// `slow-read`: how long reading stops, and whether it goes on after.
     pub fn slow_read(&self) -> (Duration, SlowReadMode) {
         (self.params.slow_read_for, self.params.slow_read_mode)
@@ -352,6 +401,8 @@ pub enum BadOutcome {
     /// The server answered with this status: 4xx/5xx count as ended by
     /// the server, others as unexpected (e.g. 200 for a wrong body).
     Answered(u16),
+    /// `drop`: the connection was dropped at this point.
+    Dropped(DropPoint),
 }
 
 impl BadArgs {
@@ -652,6 +703,14 @@ impl BadConfig {
             && client_is_bad(client as u64, self.share)
     }
 
+    /// The configured `drop` fault, if any (for `collateral`).
+    pub fn drop_kind(&self) -> Option<BadKind> {
+        self.kinds
+            .iter()
+            .map(|(kind, _)| *kind)
+            .find(|kind| matches!(kind, BadKind::Drop(..)))
+    }
+
     /// Empty counters for the configured faults (so they show `sent: 0`).
     pub fn new_summary(&self) -> BadSummary {
         let mut summary = BadSummary {
@@ -701,6 +760,7 @@ impl LanePlan {
         Some(BadAction {
             kind,
             random: rng.next_u64(),
+            drop_at: DropPoint::AfterHead,
             params: self.params,
         })
     }
@@ -733,11 +793,15 @@ pub struct BadCounts {
     pub at: BTreeMap<String, u64>,
     /// The server did not behave as expected (reasons: `unexpected_reasons`).
     pub unexpected: u64,
+    /// `drop` (HTTP/2, HTTP/3): other requests of the dropped connection
+    /// that failed with it; not counted in `err_*`.
+    pub collateral: u64,
 }
 
 impl BadCounts {
     fn add(&mut self, other: &BadCounts) {
         self.sent += other.sent;
+        self.collateral += other.collateral;
         self.completed += other.completed;
         self.ended_by_server += other.ended_by_server;
         self.unexpected += other.unexpected;
@@ -815,6 +879,13 @@ pub struct BadSummary {
 }
 
 impl BadSummary {
+    /// A request that failed as a fault dropped its connection (HTTP/2,
+    /// HTTP/3: the other streams of it); counted there, not as an error.
+    pub fn record_collateral(&mut self, kind: BadKind) {
+        self.bad_total += 1;
+        self.bad.counts_mut(kind).collateral += 1;
+    }
+
     /// A completed request of a good client.
     pub fn record_good(&mut self, ok: bool) {
         self.good.requests += 1;
@@ -836,6 +907,10 @@ impl BadSummary {
             Ok(BadOutcome::Done) => None,
             Ok(BadOutcome::Completed) => {
                 counts.completed += 1;
+                None
+            }
+            Ok(BadOutcome::Dropped(point)) => {
+                *counts.at.entry(point.key().to_string()).or_insert(0) += 1;
                 None
             }
             Ok(BadOutcome::EndedByServer) => {
@@ -985,7 +1060,13 @@ mod tests {
 
     #[test]
     fn faults_not_built_yet_fail_at_start() {
-        assert!(error(&["--bad-drop", "0.1"], Protocol::H1).contains("not implemented yet"));
+        assert!(
+            check(
+                &["--bad-drop", "0.1", "--bad-drop-mode", "reset"],
+                Protocol::H3
+            )
+            .is_ok()
+        );
         let body = args(&["--bad-body", "0.1", "--bad-body-mode", "early-end"]).validate(
             Protocol::H3,
             &http::Method::POST,
@@ -1093,10 +1174,40 @@ mod tests {
     }
 
     #[test]
+    fn drop_points_and_counting() {
+        let mut plan = config(12, 1.0, vec![(BadKind::Drop(DropMode::Reset), 1.0)])
+            .lane_plans(0, 1, 1)
+            .remove(0);
+        let points = [
+            DropPoint::BeforeHead,
+            DropPoint::AfterHead,
+            DropPoint::InResponse,
+        ];
+        let mut seen = std::collections::BTreeSet::new();
+        for _ in 0..200 {
+            let action = plan.draw().expect("drawn").with_drop_point(&points);
+            seen.insert(action.drop_point().key());
+        }
+        assert_eq!(seen.len(), 3, "all points drawn: {seen:?}");
+
+        let kind = BadKind::Drop(DropMode::Reset);
+        let mut s = config(1, 1.0, vec![(kind, 1.0)]).new_summary();
+        s.record(kind, Ok(BadOutcome::Dropped(DropPoint::InHead)));
+        s.record(kind, Ok(BadOutcome::Dropped(DropPoint::InHead)));
+        s.record_collateral(kind);
+        let counts = &s.bad.drop["reset"];
+        assert_eq!(counts.sent, 2);
+        assert_eq!(counts.at.get("in_head"), Some(&2));
+        assert_eq!(counts.collateral, 1);
+        assert_eq!(s.bad_total, 3, "collateral requests are disturbed ones too");
+    }
+
+    #[test]
     fn cancel_point() {
         let action = |after, random| BadAction {
             kind: BadKind::Cancel,
             random,
+            drop_at: DropPoint::AfterHead,
             params: FaultParams {
                 cancel_after: after,
                 slow_read_for: SLOW_READ_FOR_DEFAULT,

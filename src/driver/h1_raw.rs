@@ -13,10 +13,11 @@ use tokio_rustls::client::TlsStream;
 use super::{
     BODY_LONG_H1_EXCESS, ConnectOptions, Exchange, IpVersion, RequestConfig, RequestError,
     RequestResult, Retry, SLOW_READ_TCP_RCVBUF, TlsInfo, fault_not_built,
-    maybe_enable_tcp_quickack, tls_info_from_rustls_conn,
+    maybe_enable_tcp_quickack, set_linger_zero, tls_info_from_rustls_conn,
 };
 use crate::bad::{
-    BadAction, BadKind, BadOutcome, BodyMode, SlowReadMode, SlowSend, SlowSendMode, SlowSendPart,
+    BadAction, BadKind, BadOutcome, BodyMode, DropMode, DropPoint, SlowReadMode, SlowSend,
+    SlowSendMode, SlowSendPart,
 };
 use crate::metrics::ErrorClass;
 
@@ -370,6 +371,68 @@ impl H1RawConnection {
             .await
             .map_err(|_| RequestError::timeout("Request timed out"));
         // the connection's state is unclear after a wrong body
+        self.close();
+        result?
+    }
+
+    /// `--bad-drop` (its own function, called through a boxed dyn future,
+    /// see `Connection::send_request`): the connection is dropped at
+    /// `point` (before the head, after half of it, after the request, or
+    /// after the response head), closed (FIN) or reset (RST, `SO_LINGER`
+    /// 0). The next request connects anew. `in_handshake` is done by the
+    /// runner on a new connection (`ConnectionFactory::drop_in_handshake`).
+    pub async fn send_drop(
+        &mut self,
+        config: &RequestConfig,
+        point: DropPoint,
+        mode: DropMode,
+    ) -> Result<BadOutcome, RequestError> {
+        self.prepare_request_template(config);
+        let start = Instant::now();
+        let mut request = self
+            .request_head
+            .clone()
+            .expect("raw h1 request head should be prepared");
+        let head_len = request.len();
+        if let Some(body) = &config.body {
+            request.extend_from_slice(body);
+        }
+
+        let fut = async {
+            let stream = self
+                .stream
+                .as_mut()
+                .ok_or_else(|| RequestError::connect("raw h1 stream not connected"))?;
+            let to_send = match point {
+                DropPoint::BeforeHead | DropPoint::InHandshake => 0,
+                DropPoint::InHead => head_len / 2,
+                DropPoint::AfterHead | DropPoint::InResponse => request.len(),
+            };
+            if to_send > 0 && write_now(stream, &request[..to_send]).await.is_err() {
+                return Ok(BadOutcome::EndedByServer);
+            }
+            if point == DropPoint::InResponse {
+                match self.read_response_head::<true>(start).await {
+                    Ok(..) => {}
+                    Err(e) if matches!(e.class, ErrorClass::Connect) => {
+                        return Ok(BadOutcome::EndedByServer);
+                    }
+                    Err(e) => return Err(e),
+                }
+            }
+            Ok(BadOutcome::Dropped(point))
+        };
+
+        let result = tokio::time::timeout(config.request_timeout, fut)
+            .await
+            .map_err(|_| RequestError::timeout("Request timed out"));
+        if mode == DropMode::Reset {
+            match self.stream.as_ref() {
+                Some(IoStream::Plain(s)) => set_linger_zero(s),
+                Some(IoStream::Tls(s)) => set_linger_zero(s.get_ref().0),
+                None => {}
+            }
+        }
         self.close();
         result?
     }
@@ -903,6 +966,25 @@ impl H1RawFactory {
             tcp_quickack,
             use_tls: scheme.eq_ignore_ascii_case("https"),
         })
+    }
+
+    pub fn uses_tls(&self) -> bool {
+        self.use_tls
+    }
+
+    /// `--bad-drop` at `in_handshake`: a plain TCP connection, with what a
+    /// TLS client needs for its ClientHello.
+    pub async fn connect_tcp_for_drop(
+        &self,
+        options: ConnectOptions,
+    ) -> Result<(TcpStream, Arc<rustls::ClientConfig>, String), RequestError> {
+        let recv_buffer = options
+            .small_receive_buffers
+            .then_some(SLOW_READ_TCP_RCVBUF);
+        let (tcp, _) =
+            connect_tcp_with_fallback(&self.server_addrs, self.connect_timeout, recv_buffer)
+                .await?;
+        Ok((tcp, self.tls_config.clone(), self.server_name.clone()))
     }
 
     pub async fn connect(&self, options: ConnectOptions) -> Result<H1RawConnection, RequestError> {

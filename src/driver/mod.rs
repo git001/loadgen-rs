@@ -11,8 +11,9 @@ use bytes::Bytes;
 use rustls::ClientConnection;
 use tokio::net::TcpStream;
 
-use crate::bad::{BadAction, BadKind, BadOutcome};
+use crate::bad::{BadAction, BadKind, BadOutcome, DropMode, DropPoint};
 use crate::metrics::ErrorClass;
+use tokio::io::AsyncWriteExt;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum IpVersion {
@@ -146,6 +147,13 @@ pub const BODY_LONG_EXTRA: &[u8] = b"BAD-BODY-EXCESS!";
 /// `--bad-body-mode long` on HTTP/1.1, where bytes after the body are the
 /// next request: a line a server can only reject (400) or close on.
 pub const BODY_LONG_H1_EXCESS: &[u8] = b"BAD-BODY-EXCESS\r\n\r\n";
+
+/// `--bad-drop-mode reset`: closing the socket then sends RST, not FIN.
+pub fn set_linger_zero<S: std::os::fd::AsFd>(socket: &S) {
+    if let Err(e) = socket2::SockRef::from(socket).set_linger(Some(Duration::ZERO)) {
+        tracing::debug!("Failed to set SO_LINGER 0: {e}");
+    }
+}
 
 /// Configuration passed to each driver/connection.
 #[derive(Debug, Clone)]
@@ -284,7 +292,18 @@ impl Connection {
     pub fn is_closed(&self) -> bool {
         match self {
             Connection::H1Raw(c) => c.is_closed(),
-            Connection::H2(_) | Connection::H3(_) => false,
+            Connection::H2(c) => c.dropped_by_fault(),
+            Connection::H3(c) => c.dropped_by_fault(),
+        }
+    }
+
+    /// Whether a fault (`--bad-drop`) dropped this (shared) connection:
+    /// the other requests on it fail with it (counted as `collateral`).
+    pub fn dropped_by_fault(&self) -> bool {
+        match self {
+            Connection::H1Raw(_) => false,
+            Connection::H2(c) => c.dropped_by_fault(),
+            Connection::H3(c) => c.dropped_by_fault(),
         }
     }
 
@@ -299,15 +318,24 @@ impl Connection {
         // a request sent wrongly (body) or slowly goes its own way (boxed
         // dyn future), so that the normal request futures keep their size
         if let Some(fault) = fault
-            && matches!(fault.kind, BadKind::Body(..) | BadKind::SlowSend)
+            && matches!(
+                fault.kind,
+                BadKind::Body(..) | BadKind::SlowSend | BadKind::Drop(..)
+            )
         {
             let send_future: Pin<Box<dyn Future<Output = _> + '_>> = match (self, fault.kind) {
                 (Connection::H1Raw(c), BadKind::Body(mode)) => {
                     Box::pin(c.send_body_fault(config, mode))
                 }
+                (Connection::H1Raw(c), BadKind::Drop(mode)) => {
+                    Box::pin(c.send_drop(config, fault.drop_point(), mode))
+                }
                 (Connection::H1Raw(c), _) => Box::pin(c.send_slow_send(config, fault)),
                 (Connection::H2(c), BadKind::Body(mode)) => {
                     Box::pin(c.send_body_fault(config, mode))
+                }
+                (Connection::H2(c), BadKind::Drop(mode)) => {
+                    Box::pin(c.send_drop(config, fault.drop_point(), mode))
                 }
                 (Connection::H2(c), _) => Box::pin(c.send_slow_send(config, fault)),
                 (Connection::H3(c), _) => Box::pin(c.send_fault(config, fault)),
@@ -345,6 +373,63 @@ impl ConnectionFactory {
             ConnectionFactory::H2(_) => true,
             ConnectionFactory::H3(f) => f.supports_multiplexed_lanes(),
         }
+    }
+
+    /// `--bad-drop`: the points at which a request can drop its
+    /// connection. HTTP/2 and HTTP/3 send the head in one frame (no
+    /// `in_head`); `in_handshake` only for TLS over TCP (quinn cannot stop
+    /// within a QUIC handshake).
+    pub fn drop_points(&self) -> &'static [DropPoint] {
+        use DropPoint::*;
+        match self {
+            ConnectionFactory::H1Raw(f) if f.uses_tls() => {
+                &[BeforeHead, InHead, AfterHead, InResponse, InHandshake]
+            }
+            ConnectionFactory::H1Raw(_) => &[BeforeHead, InHead, AfterHead, InResponse],
+            ConnectionFactory::H2(f) if f.uses_tls() => {
+                &[BeforeHead, AfterHead, InResponse, InHandshake]
+            }
+            ConnectionFactory::H2(_) | ConnectionFactory::H3(_) => {
+                &[BeforeHead, AfterHead, InResponse]
+            }
+        }
+    }
+
+    /// `--bad-drop` at `in_handshake`: a new TCP connection that sends half
+    /// a TLS ClientHello, then is closed (FIN) or reset (RST). The lane's
+    /// own connection is not touched.
+    pub async fn drop_in_handshake(
+        &self,
+        mode: DropMode,
+        options: ConnectOptions,
+    ) -> Result<BadOutcome, RequestError> {
+        let (tcp, tls_config, server_name) = match self {
+            ConnectionFactory::H1Raw(f) => f.connect_tcp_for_drop(options).await?,
+            ConnectionFactory::H2(f) => f.connect_tcp_for_drop(options).await?,
+            ConnectionFactory::H3(_) => {
+                return Err(fault_not_built(BadKind::Drop(mode)));
+            }
+        };
+        let name = rustls::pki_types::ServerName::try_from(server_name)
+            .map_err(|e| RequestError::tls(format!("Invalid TLS server name: {e}")))?;
+        let mut client = rustls::ClientConnection::new(tls_config, name)
+            .map_err(|e| RequestError::tls(format!("TLS client failed: {e}")))?;
+        let mut hello = Vec::new();
+        while client.wants_write() {
+            client
+                .write_tls(&mut hello)
+                .map_err(|e| RequestError::tls(format!("TLS ClientHello failed: {e}")))?;
+        }
+        let mut tcp = tcp;
+        if let Err(e) = tcp.write_all(&hello[..hello.len() / 2]).await {
+            tracing::debug!("drop in handshake ended by the server: {e}");
+            return Ok(BadOutcome::EndedByServer);
+        }
+        if mode == DropMode::Reset {
+            set_linger_zero(&tcp);
+        }
+        drop(tcp);
+        Ok(BadOutcome::Dropped(DropPoint::InHandshake))
     }
 
     pub async fn create_connection(

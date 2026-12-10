@@ -684,3 +684,67 @@ fn slow_send_body_stall_ends() {
     );
     assert_eq!(r.err_total, 0, "{r:?}");
 }
+
+/// `--bad-drop` on HTTP/1.1 over TLS: every point is drawn, in_handshake
+/// included; the good clients and the other requests have no errors.
+#[test]
+fn drop_h1_tls_all_points() {
+    let Some(ht) = Haterm::start(None, None) else {
+        return;
+    };
+    for mode in ["close", "reset"] {
+        let r = run(
+            json!({"url": ht.tls_url("s=16k"), "protocol": "h1", "insecure": true}),
+            json!({"requests": 0, "duration_s": 1.0, "clients": 4, "seed": 13,
+                   "bad_share": 0.5, "bad_drop": 0.2, "bad_drop_mode": mode}),
+        );
+        let bad = assert_bad_run_consistent(&r);
+        let counts = &bad.bad.drop[mode];
+        assert!(counts.sent > 0, "{mode}: {r:?}");
+        for point in [
+            "before_head",
+            "in_head",
+            "after_head",
+            "in_response",
+            "in_handshake",
+        ] {
+            assert!(
+                counts.at.get(point).is_some_and(|n| *n > 0),
+                "{mode} {point}: {r:?}"
+            );
+        }
+        assert_eq!(
+            counts.at.values().sum::<u64>(),
+            counts.sent,
+            "{mode}: {r:?}"
+        );
+        assert_eq!(r.err_total, 0, "{mode}: {r:?}");
+    }
+}
+
+/// `--bad-drop` on HTTP/2 and HTTP/3: the other streams of a dropped
+/// connection count as collateral, not as errors; the good clients have
+/// none.
+#[test]
+fn drop_h2_h3_collateral_is_no_error() {
+    let Some(ht) = Haterm::start(None, None) else {
+        return;
+    };
+    for (protocol, mode) in [
+        ("h2", "close"),
+        ("h2", "reset"),
+        ("h3", "close"),
+        ("h3", "reset"),
+    ] {
+        let r = run(
+            json!({"url": ht.tls_url("s=16k"), "protocol": protocol, "insecure": true}),
+            json!({"requests": 0, "duration_s": 1.0, "clients": 4, "max_streams": 4,
+                   "seed": 14, "bad_share": 0.5, "bad_drop": 0.2, "bad_drop_mode": mode}),
+        );
+        let bad = assert_bad_run_consistent(&r);
+        let counts = &bad.bad.drop[mode];
+        assert!(counts.sent > 0, "{protocol} {mode}: {r:?}");
+        assert_eq!(counts.unexpected, 0, "{protocol} {mode}: {r:?}");
+        assert_eq!(r.err_total, 0, "{protocol} {mode}: {r:?}");
+    }
+}

@@ -2,18 +2,21 @@ use std::future::Future;
 use std::net::{SocketAddr, ToSocketAddrs};
 use std::pin::Pin;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 use rustls::pki_types::ServerName;
 use tokio::net::{TcpSocket, TcpStream};
 use tokio_rustls::TlsConnector;
 
-use crate::bad::{BadAction, BadKind, BadOutcome, BodyMode, SlowReadMode, SlowSendMode};
+use crate::bad::{
+    BadAction, BadKind, BadOutcome, BodyMode, DropMode, DropPoint, SlowReadMode, SlowSendMode,
+};
 
 use super::{
     BODY_LONG_EXTRA, ConnectOptions, Exchange, IpVersion, RequestConfig, RequestError,
     RequestResult, Retry, SLOW_READ_STREAM_WINDOW, TlsInfo, fault_not_built,
-    maybe_enable_tcp_quickack, tls_info_from_rustls_conn,
+    maybe_enable_tcp_quickack, set_linger_zero, tls_info_from_rustls_conn,
 };
 
 trait IoStream: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send {}
@@ -33,6 +36,31 @@ pub struct H2Connection {
     /// Flow-control capacity released at once: below the stream window,
     /// else a small window (`ConnectOptions`) is never opened again.
     release_batch: usize,
+    /// Drops the connection for `--bad-drop` (shared by all its lanes).
+    drop_handle: Arc<H2DropHandle>,
+}
+
+/// The task that drives an HTTP/2 connection, to drop it (`--bad-drop`).
+#[derive(Debug)]
+struct H2DropHandle {
+    task: tokio::task::AbortHandle,
+    /// The socket, for `SO_LINGER` 0 before a reset.
+    raw_fd: std::os::fd::RawFd,
+    dropped: AtomicBool,
+}
+
+impl H2DropHandle {
+    /// Drops the connection: the task that owns the socket ends, which
+    /// closes it (FIN), or resets it (RST) with `SO_LINGER` 0 set before.
+    fn drop_connection(&self, mode: DropMode) {
+        if mode == DropMode::Reset && !self.task.is_finished() {
+            // the task owns the socket and still runs: the fd is valid
+            let fd = unsafe { std::os::fd::BorrowedFd::borrow_raw(self.raw_fd) };
+            set_linger_zero(&fd);
+        }
+        self.dropped.store(true, Ordering::Relaxed);
+        self.task.abort();
+    }
 }
 
 const H2_STREAM_WINDOW: u32 = 1 << 30;
@@ -341,6 +369,70 @@ impl H2Connection {
     }
 }
 
+impl H2Connection {
+    /// Whether `--bad-drop` dropped this connection (shared by its lanes).
+    pub fn dropped_by_fault(&self) -> bool {
+        self.drop_handle.dropped.load(Ordering::Relaxed)
+    }
+
+    /// The connection failed before this drop: the server ended it, or
+    /// another fault dropped it already (an error then, counted by the
+    /// runner as `collateral`).
+    fn ended_before_drop(&self, e: h2::Error) -> Result<BadOutcome, RequestError> {
+        if self.dropped_by_fault() {
+            return Err(classify_h2_error(e));
+        }
+        tracing::debug!("drop ended by the server: {e}");
+        Ok(BadOutcome::EndedByServer)
+    }
+
+    /// `--bad-drop` (its own function, called through a boxed dyn future,
+    /// see `Connection::send_request`): drops the whole connection at
+    /// `point` (before the request, after it, or after the response head);
+    /// its other streams fail with it (`collateral`). `after_head` waits
+    /// 1 ms for the connection task to write the request first.
+    pub async fn send_drop(
+        &mut self,
+        config: &RequestConfig,
+        point: DropPoint,
+        mode: DropMode,
+    ) -> Result<BadOutcome, RequestError> {
+        self.prepare_request_template(config);
+        let request = self
+            .request_template
+            .clone()
+            .expect("h2 request template should be prepared");
+        let body = self.request_body.clone();
+        let end_of_stream = self.end_of_stream;
+
+        let fut = async {
+            if matches!(point, DropPoint::AfterHead | DropPoint::InResponse) {
+                let (response_fut, mut send_stream) = self
+                    .sender
+                    .send_request(request, end_of_stream)
+                    .map_err(classify_h2_open_error)?;
+                if let Some(body) = body
+                    && let Err(e) = send_stream.send_data(body, true)
+                {
+                    return self.ended_before_drop(e);
+                }
+                if point == DropPoint::AfterHead {
+                    tokio::time::sleep(Duration::from_millis(1)).await;
+                } else if let Err(e) = response_fut.await {
+                    return self.ended_before_drop(e);
+                }
+            }
+            Ok(BadOutcome::Dropped(point))
+        };
+
+        let result = tokio::time::timeout(config.request_timeout, fut)
+            .await
+            .map_err(|_| RequestError::timeout("Request timed out"));
+        self.drop_handle.drop_connection(mode);
+        result?
+    }
+}
+
 /// The `content-length` of a response, if valid.
 fn content_length<T>(response: &http::Response<T>) -> Option<u64> {
     response
@@ -417,6 +509,20 @@ impl H2Factory {
         })
     }
 
+    pub fn uses_tls(&self) -> bool {
+        self.use_tls
+    }
+
+    /// `--bad-drop` at `in_handshake`: a plain TCP connection, with what a
+    /// TLS client needs for its ClientHello.
+    pub async fn connect_tcp_for_drop(
+        &self,
+        _options: ConnectOptions,
+    ) -> Result<(TcpStream, Arc<rustls::ClientConfig>, String), RequestError> {
+        let (tcp, _) = connect_tcp_with_fallback(&self.server_addrs, self.connect_timeout).await?;
+        Ok((tcp, self.tls_config.clone(), self.server_name.clone()))
+    }
+
     pub async fn connect(&self, options: ConnectOptions) -> Result<H2Connection, RequestError> {
         let (tcp, remote_addr) =
             connect_tcp_with_fallback(&self.server_addrs, self.connect_timeout).await?;
@@ -426,6 +532,7 @@ impl H2Factory {
         }
         maybe_enable_tcp_quickack(&tcp, self.tcp_quickack);
 
+        let raw_fd = std::os::fd::AsRawFd::as_raw_fd(&tcp);
         let (io, tls_info): (BoxIo, TlsInfo) = if self.use_tls {
             let connector = TlsConnector::from(self.tls_config.clone());
             let server_name = ServerName::try_from(self.server_name.clone())
@@ -460,10 +567,15 @@ impl H2Factory {
                 .map_err(|_| RequestError::timeout("H2 handshake timed out"))?
                 .map_err(classify_h2_error)?;
 
-        tokio::spawn(async move {
+        let task = tokio::spawn(async move {
             if let Err(e) = connection.await {
                 tracing::debug!("H2 connection driver closed: {e}");
             }
+        });
+        let drop_handle = Arc::new(H2DropHandle {
+            task: task.abort_handle(),
+            raw_fd,
+            dropped: AtomicBool::new(false),
         });
 
         Ok(H2Connection {
@@ -475,6 +587,7 @@ impl H2Factory {
             bytes_out_estimate: None,
             tls_info,
             release_batch: H2_RELEASE_BATCH_BYTES.min(stream_window as usize / 2),
+            drop_handle,
         })
     }
 }

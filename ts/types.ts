@@ -37,6 +37,8 @@ export interface BenchConfig {
   bad_slow_send_part?: "head" | "body";
   bad_body?: number;
   bad_body_mode?: "short" | "long" | "abort" | "early-end";
+  bad_drop?: number;
+  bad_drop_mode?: "close" | "reset";
   rps?: number;
   insecure?: boolean;
   tls_ciphers?: string;

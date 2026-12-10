@@ -7,7 +7,7 @@ use std::time::{Duration, Instant};
 
 use futures_util::stream::{FuturesUnordered, StreamExt};
 
-use crate::bad::{BadAction, BadConfig, BadKind, BadOutcome, BadSummary, LanePlan};
+use crate::bad::{BadAction, BadConfig, BadKind, BadOutcome, BadSummary, DropPoint, LanePlan};
 use crate::driver::{
     ConnectOptions, Connection, ConnectionFactory, Exchange, RequestConfig, RequestError, Retry,
 };
@@ -414,6 +414,7 @@ async fn run_worker_loop_h3(
             plan,
             summary,
             connect,
+            bad.and_then(BadConfig::drop_kind),
         ));
     }
 
@@ -443,10 +444,12 @@ async fn run_h3_client_actor(
     mut plan: Option<LanePlan>,
     summary: Option<BadSummary>,
     connect: ConnectOptions,
+    summary_drop_kind: Option<BadKind>,
 ) -> WorkerMetrics {
     let mut metrics = WorkerMetrics::new();
     metrics.bad = summary.map(Box::new);
     let good_client = plan.as_ref().is_some_and(|p| !p.is_bad());
+    let drop_kind = summary_drop_kind;
     let sample = metrics_sample as u64;
     let mut ok_seq: u64 = 0;
     let mut retry_at = Instant::now();
@@ -501,6 +504,10 @@ async fn run_h3_client_actor(
                 metrics.requests_started += 1;
             }
 
+            // a fault dropped it (--bad-drop): connect again
+            if conn.as_ref().is_some_and(Connection::is_closed) {
+                conn = None;
+            }
             // after the budget: a failed connect is a failed request that
             // used its share of -n, as on H1/H2 (else -n never runs out)
             if conn.is_none() {
@@ -539,7 +546,9 @@ async fn run_h3_client_actor(
 
             // only measured requests are disturbed (and counted)
             let fault = if measuring {
-                plan.as_mut().and_then(LanePlan::draw)
+                plan.as_mut()
+                    .and_then(LanePlan::draw)
+                    .map(|action| action.with_drop_point(factory.drop_points()))
             } else {
                 None
             };
@@ -602,6 +611,19 @@ async fn run_h3_client_actor(
         metrics.record_tls_info(done.tls_protocol.as_deref(), done.tls_cipher.as_deref());
         let done_now = Instant::now();
 
+        if done.collateral
+            && let Some(kind) = drop_kind
+        {
+            // failed as a fault dropped its connection: not an error
+            if done.measuring {
+                metrics.requests_completed += 1;
+                if let Some(summary) = metrics.bad.as_mut() {
+                    summary.record_collateral(kind);
+                }
+            }
+            conn = None;
+            continue;
+        }
         if let Some(kind) = done.bad {
             // disturbed on purpose: counted apart, not as ok/err
             metrics.requests_completed += 1;
@@ -678,6 +700,8 @@ async fn run_h3_lane_once(
     bad: Option<BadAction>,
 ) -> LaneCompletion {
     let result = conn.send_request(&config, bad).await;
+    // a fault (this one's or another's) dropped the connection under it
+    let collateral = result.is_err() && conn.dropped_by_fault();
     let bad = bad.map(|action| action.kind);
     if result.is_err() {
         return LaneCompletion {
@@ -692,6 +716,7 @@ async fn run_h3_lane_once(
             // HTTP/3 sends nothing again
             retries: 0,
             bad,
+            collateral,
         };
     }
     LaneCompletion {
@@ -705,6 +730,7 @@ async fn run_h3_lane_once(
         tls_cipher: None,
         retries: 0,
         bad,
+        collateral: false,
     }
 }
 
@@ -800,6 +826,9 @@ struct LaneCompletion {
     retries: u32,
     /// The fault the request was sent with (--bad-<name>).
     bad: Option<BadKind>,
+    /// Failed as another request's fault (`--bad-drop`) dropped the
+    /// connection (HTTP/2, HTTP/3): counted as `collateral`, not an error.
+    collateral: bool,
 }
 
 /// How long a lane waits before it sends a request the server did not
@@ -825,6 +854,31 @@ async fn run_lane_once(
     // of counting a failed request
     if conn.as_ref().is_some_and(Connection::is_closed) {
         conn = None;
+    }
+
+    // --bad-drop in the TLS handshake: on a connection of its own; the
+    // lane's stays as it is
+    if let Some(action) = bad
+        && let BadKind::Drop(mode) = action.kind
+        && action.drop_point() == DropPoint::InHandshake
+    {
+        let result = factory
+            .drop_in_handshake(mode, connect)
+            .await
+            .map(Exchange::Fault);
+        return LaneCompletion {
+            lane_idx,
+            conn,
+            result,
+            measuring,
+            connect_us,
+            connect_addr,
+            tls_protocol,
+            tls_cipher,
+            retries,
+            bad: Some(action.kind),
+            collateral: false,
+        };
     }
 
     let result = loop {
@@ -859,6 +913,8 @@ async fn run_lane_once(
         }
     };
 
+    // a fault (this one's or another's) dropped the connection under it
+    let collateral = result.is_err() && conn.as_ref().is_some_and(Connection::dropped_by_fault);
     // closed (by a fault, or by the server): dropped now, not when the
     // lane sends its next request
     if result.is_err() || conn.as_ref().is_some_and(Connection::is_closed) {
@@ -876,6 +932,7 @@ async fn run_lane_once(
         tls_cipher,
         retries,
         bad: bad.map(|action| action.kind),
+        collateral,
     }
 }
 
@@ -908,6 +965,8 @@ async fn run_worker_loop(
         })
         .collect();
     // None without --bad-<name>: one branch per request
+    // --bad-drop: requests failed with a dropped connection count there
+    let drop_kind = bad.and_then(BadConfig::drop_kind);
     let mut lane_plans: Option<Vec<LanePlan>> =
         bad.map(|cfg| cfg.lane_plans(worker_lane_base, lane_count, lanes_per_client));
     worker_metrics.bad = bad.map(|cfg| Box::new(cfg.new_summary()));
@@ -998,7 +1057,10 @@ async fn run_worker_loop(
             let lane_conn = conns[lane_idx].take();
             // only measured requests are disturbed (and counted)
             let fault = if measuring {
-                lane_plans.as_mut().and_then(|plans| plans[lane_idx].draw())
+                lane_plans
+                    .as_mut()
+                    .and_then(|plans| plans[lane_idx].draw())
+                    .map(|action| action.with_drop_point(factory.drop_points()))
             } else {
                 None
             };
@@ -1067,6 +1129,19 @@ async fn run_worker_loop(
         let done_now = Instant::now();
         conns[done.lane_idx] = done.conn;
 
+        if done.collateral
+            && let Some(kind) = drop_kind
+        {
+            // failed as a fault dropped its connection: not an error
+            if done.measuring {
+                worker_metrics.requests_completed += 1;
+                if let Some(summary) = worker_metrics.bad.as_mut() {
+                    summary.record_collateral(kind);
+                }
+            }
+            conns[done.lane_idx] = None;
+            continue;
+        }
         if let Some(kind) = done.bad {
             // disturbed on purpose: counted apart, not as ok/err
             worker_metrics.requests_completed += 1;

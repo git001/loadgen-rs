@@ -1,10 +1,16 @@
 use std::net::{SocketAddr, ToSocketAddrs};
 use std::path::Path;
+use std::pin::Pin;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::task::{Context, Poll};
 use std::time::{Duration, Instant};
 
 use bytes::Buf;
 
-use crate::bad::{BadAction, BadKind, BadOutcome, BodyMode, SlowReadMode, SlowSendMode};
+use crate::bad::{
+    BadAction, BadKind, BadOutcome, BodyMode, DropMode, DropPoint, SlowReadMode, SlowSendMode,
+};
 use crate::metrics::ErrorClass;
 use crate::tls;
 
@@ -49,6 +55,13 @@ pub enum H3Connection {
 }
 
 impl H3Connection {
+    /// Whether `--bad-drop` dropped this connection (shared by its streams).
+    pub fn dropped_by_fault(&self) -> bool {
+        match self {
+            H3Connection::Quinn(c) => c.drop_handle.dropped.load(Ordering::Relaxed),
+        }
+    }
+
     pub fn tls_info(&self) -> &TlsInfo {
         match self {
             H3Connection::Quinn(c) => c.tls_info(),
@@ -135,6 +148,16 @@ pub struct H3QuinnConnection {
     request_body: Option<bytes::Bytes>,
     bytes_out_estimate: Option<u64>,
     tls_info: TlsInfo,
+    /// `--bad-drop`: one shared handle (a single Arc per stream clone).
+    drop_handle: Arc<H3DropHandle>,
+}
+
+/// The QUIC connection and its endpoint, to drop it (`--bad-drop`), and
+/// whether a fault did (shared by its streams).
+struct H3DropHandle {
+    quic: quinn::Connection,
+    endpoint: quinn::Endpoint,
+    dropped: AtomicBool,
 }
 
 impl std::fmt::Debug for H3QuinnConnection {
@@ -282,6 +305,9 @@ impl H3QuinnConnection {
         config: &RequestConfig,
         fault: BadAction,
     ) -> Result<BadOutcome, RequestError> {
+        if let BadKind::Drop(mode) = fault.kind {
+            return self.send_drop(config, fault.drop_point(), mode).await;
+        }
         self.prepare_request_template(config);
         let mut request = self
             .request_template
@@ -384,6 +410,128 @@ impl H3QuinnConnection {
         tokio::time::timeout(config.request_timeout, fut)
             .await
             .map_err(|_| RequestError::timeout("Request timed out"))?
+    }
+}
+
+impl H3QuinnConnection {
+    /// `--bad-drop`: drops the whole connection at `point` (before the
+    /// request, after it, or after the response head); its other streams
+    /// fail with it (`collateral`). `close` sends CONNECTION_CLOSE
+    /// (H3_NO_ERROR); `reset` vanishes: the endpoint's UDP socket is swapped
+    /// for one that sends nothing, so the server notices only by its idle
+    /// timeout. `after_head` waits 1 ms for the request to go out first.
+    async fn send_drop(
+        &mut self,
+        config: &RequestConfig,
+        point: DropPoint,
+        mode: DropMode,
+    ) -> Result<BadOutcome, RequestError> {
+        self.prepare_request_template(config);
+        let request = self
+            .request_template
+            .clone()
+            .expect("h3 request template should be prepared");
+        let body = self.request_body.clone();
+        let fut = async {
+            if matches!(point, DropPoint::AfterHead | DropPoint::InResponse) {
+                let mut stream = self
+                    .send_request
+                    .send_request(request)
+                    .await
+                    .map_err(|e| RequestError::http(format!("H3 send failed: {e}")))?;
+                if let Some(body) = body
+                    && let Err(e) = stream.send_data(body).await
+                {
+                    return self.ended_before_drop(&e);
+                }
+                if let Err(e) = stream.finish().await {
+                    return self.ended_before_drop(&e);
+                }
+                if point == DropPoint::AfterHead {
+                    tokio::time::sleep(Duration::from_millis(1)).await;
+                } else if let Err(e) = stream.recv_response().await {
+                    return self.ended_before_drop(&e);
+                }
+            }
+            Ok(BadOutcome::Dropped(point))
+        };
+        let result = tokio::time::timeout(config.request_timeout, fut)
+            .await
+            .map_err(|_| RequestError::timeout("Request timed out"));
+        if mode == DropMode::Reset {
+            let handle = &self.drop_handle;
+            match handle.endpoint.local_addr() {
+                Ok(local) => {
+                    if let Err(e) = handle
+                        .endpoint
+                        .rebind_abstract(Arc::new(BlackHole { local }))
+                    {
+                        tracing::debug!("drop reset: could not swap the UDP socket: {e}");
+                    }
+                }
+                Err(e) => tracing::debug!("drop reset: no local address: {e}"),
+            }
+        }
+        self.drop_handle.dropped.store(true, Ordering::Relaxed);
+        // H3_NO_ERROR
+        self.drop_handle
+            .quic
+            .close(quinn::VarInt::from_u32(0x100), b"");
+        result?
+    }
+}
+
+impl H3QuinnConnection {
+    /// The connection failed before this drop: the server ended it, or
+    /// another fault dropped it already (an error then, counted by the
+    /// runner as `collateral`).
+    fn ended_before_drop(&self, e: &dyn std::fmt::Display) -> Result<BadOutcome, RequestError> {
+        if self.drop_handle.dropped.load(Ordering::Relaxed) {
+            return Err(RequestError::http(format!("H3 connection dropped: {e}")));
+        }
+        tracing::debug!("drop ended by the server: {e}");
+        Ok(BadOutcome::EndedByServer)
+    }
+}
+
+/// A UDP socket that sends nothing and receives nothing: `--bad-drop-mode
+/// reset` on HTTP/3 swaps it in, so the connection vanishes without a
+/// CONNECTION_CLOSE.
+#[derive(Debug)]
+struct BlackHole {
+    local: SocketAddr,
+}
+
+impl quinn::AsyncUdpSocket for BlackHole {
+    fn create_io_poller(self: Arc<Self>) -> Pin<Box<dyn quinn::UdpPoller>> {
+        Box::pin(AlwaysWritable)
+    }
+
+    fn try_send(&self, _transmit: &quinn::udp::Transmit) -> std::io::Result<()> {
+        Ok(())
+    }
+
+    fn poll_recv(
+        &self,
+        _cx: &mut Context,
+        _bufs: &mut [std::io::IoSliceMut<'_>],
+        _meta: &mut [quinn::udp::RecvMeta],
+    ) -> Poll<std::io::Result<usize>> {
+        Poll::Pending
+    }
+
+    fn local_addr(&self) -> std::io::Result<SocketAddr> {
+        Ok(self.local)
+    }
+}
+
+/// The writer side of `BlackHole`: always ready.
+#[derive(Debug)]
+struct AlwaysWritable;
+
+impl quinn::UdpPoller for AlwaysWritable {
+    fn poll_writable(self: Pin<&mut Self>, _cx: &mut Context) -> Poll<std::io::Result<()>> {
+        Poll::Ready(Ok(()))
     }
 }
 
@@ -564,6 +712,7 @@ impl H3QuinnFactory {
         let mut builder = h3::client::builder();
         // Disable GREASE frame emission for benchmark comparability / lower control overhead.
         builder.send_grease(false);
+        let quic = connection.clone();
         let (mut driver, send_request) = builder
             .build(h3_quinn::Connection::new(connection))
             .await
@@ -585,6 +734,11 @@ impl H3QuinnFactory {
                 protocol: Some("TLSv1.3".to_string()),
                 cipher: None,
             },
+            drop_handle: Arc::new(H3DropHandle {
+                quic,
+                endpoint,
+                dropped: AtomicBool::new(false),
+            }),
         })
     }
 }
