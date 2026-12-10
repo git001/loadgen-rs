@@ -43,7 +43,7 @@ fn format_csv(report: &RunReport) -> Result<String> {
                   ttfb_min_us,ttfb_p50_us,ttfb_p90_us,ttfb_p99_us,ttfb_mean_us,ttfb_max_us,ttfb_stdev_us,\
                   connect_min_us,connect_p50_us,connect_p90_us,connect_p99_us,connect_mean_us,connect_max_us,connect_stdev_us,\
                   err_connect,err_tls,err_timeout,err_http,elapsed_s,started_rps,rps_target_achieved_pct,\
-                  connect_v4_count,connect_v6_count,connect_addrs";
+                  connect_v4_count,connect_v6_count,connect_addrs,refused_retries";
 
     let data = vec![
         report.proto.clone(),
@@ -101,6 +101,7 @@ fn format_csv(report: &RunReport) -> Result<String> {
         report.connect_v4_count.to_string(),
         report.connect_v6_count.to_string(),
         format_connect_addrs(&report.connect_addr_counts),
+        report.refused_retries.to_string(),
     ]
     .join(",");
 
@@ -379,8 +380,8 @@ mod tests {
         let header = lines.next().expect("header line should exist");
         let data = lines.next().expect("data line should exist");
         assert!(header.ends_with(
-            "elapsed_s,started_rps,rps_target_achieved_pct,connect_v4_count,connect_v6_count,connect_addrs"
+            "elapsed_s,started_rps,rps_target_achieved_pct,connect_v4_count,connect_v6_count,connect_addrs,refused_retries"
         ));
-        assert!(data.ends_with(",100.00,100.00,1,0,127.0.0.1:443=1"));
+        assert!(data.ends_with(",100.00,100.00,1,0,127.0.0.1:443=1,0"));
     }
 }
