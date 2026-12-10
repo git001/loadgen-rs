@@ -1,33 +1,23 @@
-import { BenchConfig, RunReport } from "./types.ts";
+import type { BenchConfig, RunReport } from "./types.ts";
+import {
+  COMMON_SYMBOLS,
+  DEFAULT_LIBRARY_PATH,
+  lastError,
+  pointerTo,
+  takeString,
+  toCStringBytes,
+} from "./ffi_common.ts";
 
 const SYMBOLS = {
   loadgen_abi_version: { parameters: [], result: "u32" },
   loadgen_create: { parameters: ["pointer"], result: "pointer" },
   loadgen_run: { parameters: ["pointer"], result: "pointer", nonblocking: true },
   loadgen_metrics_snapshot: { parameters: ["pointer"], result: "pointer" },
-  loadgen_last_error: { parameters: [], result: "pointer" },
-  loadgen_free_string: { parameters: ["pointer"], result: "void" },
   loadgen_destroy: { parameters: ["pointer"], result: "void" },
+  ...COMMON_SYMBOLS,
 } as const;
 
 type LoadgenLibrary = Deno.DynamicLibrary<typeof SYMBOLS>;
-
-const DEFAULT_LIBRARY_PATH = "./target/release/libloadgen_ffi.so";
-
-function toCStringBytes(value: string): Uint8Array<ArrayBuffer> {
-  const body = new TextEncoder().encode(value);
-  const out = new Uint8Array(new ArrayBuffer(body.length + 1));
-  out.set(body, 0);
-  out[body.length] = 0;
-  return out;
-}
-
-function readCString(ptr: Deno.PointerValue): string {
-  if (ptr === null) {
-    throw new Error("null string pointer");
-  }
-  return new Deno.UnsafePointerView(ptr).getCString();
-}
 
 export class LoadgenFFI {
   private lib: LoadgenLibrary;
@@ -37,10 +27,7 @@ export class LoadgenFFI {
     this.lib = Deno.dlopen(libraryPath, SYMBOLS);
 
     const configBytes = toCStringBytes(JSON.stringify(config));
-    const configPtr = Deno.UnsafePointer.of(configBytes);
-    if (configPtr === null) {
-      throw new Error("failed to get pointer for config bytes");
-    }
+    const configPtr = pointerTo(configBytes, "config bytes");
 
     this.handle = this.lib.symbols.loadgen_create(configPtr);
     if (this.handle === null) {
@@ -59,9 +46,7 @@ export class LoadgenFFI {
     if (resultPtr === null) {
       throw new Error(this.lastError() ?? "loadgen_run failed");
     }
-    const json = readCString(resultPtr);
-    this.lib.symbols.loadgen_free_string(resultPtr);
-    return JSON.parse(json) as RunReport;
+    return JSON.parse(takeString(this.lib, resultPtr)) as RunReport;
   }
 
   snapshot(): Record<string, unknown> {
@@ -70,9 +55,7 @@ export class LoadgenFFI {
     if (snapshotPtr === null) {
       throw new Error(this.lastError() ?? "loadgen_metrics_snapshot failed");
     }
-    const json = readCString(snapshotPtr);
-    this.lib.symbols.loadgen_free_string(snapshotPtr);
-    return JSON.parse(json) as Record<string, unknown>;
+    return JSON.parse(takeString(this.lib, snapshotPtr)) as Record<string, unknown>;
   }
 
   close(): void {
@@ -84,13 +67,7 @@ export class LoadgenFFI {
   }
 
   private lastError(): string | null {
-    const ptr = this.lib.symbols.loadgen_last_error();
-    if (ptr === null) {
-      return null;
-    }
-    const msg = readCString(ptr);
-    this.lib.symbols.loadgen_free_string(ptr);
-    return msg;
+    return lastError(this.lib);
   }
 
   private requireHandle(): Deno.PointerValue {

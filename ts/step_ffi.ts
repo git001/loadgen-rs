@@ -1,4 +1,12 @@
 import type { StepRequest, StepResponse, StepSessionConfig } from "./types.ts";
+import {
+  COMMON_SYMBOLS,
+  DEFAULT_LIBRARY_PATH,
+  lastError,
+  pointerTo,
+  takeString,
+  toCStringBytes,
+} from "./ffi_common.ts";
 
 const SYMBOLS = {
   loadgen_step_abi_version: { parameters: [], result: "u32" },
@@ -7,28 +15,10 @@ const SYMBOLS = {
   loadgen_step_snapshot: { parameters: ["pointer"], result: "pointer" },
   loadgen_step_session_reset: { parameters: ["pointer"], result: "void" },
   loadgen_step_session_destroy: { parameters: ["pointer"], result: "void" },
-  loadgen_last_error: { parameters: [], result: "pointer" },
-  loadgen_free_string: { parameters: ["pointer"], result: "void" },
+  ...COMMON_SYMBOLS,
 } as const;
 
 type StepLibrary = Deno.DynamicLibrary<typeof SYMBOLS>;
-
-const DEFAULT_LIBRARY_PATH = "./target/release/libloadgen_ffi.so";
-
-function toCStringBytes(value: string): Uint8Array<ArrayBuffer> {
-  const body = new TextEncoder().encode(value);
-  const out = new Uint8Array(new ArrayBuffer(body.length + 1));
-  out.set(body, 0);
-  out[body.length] = 0;
-  return out;
-}
-
-function readCString(ptr: Deno.PointerValue): string {
-  if (ptr === null) {
-    throw new Error("null string pointer");
-  }
-  return new Deno.UnsafePointerView(ptr).getCString();
-}
 
 export class LoadgenStepFFI {
   private lib: StepLibrary;
@@ -38,10 +28,7 @@ export class LoadgenStepFFI {
     this.lib = Deno.dlopen(libraryPath, SYMBOLS);
 
     const configBytes = toCStringBytes(JSON.stringify(sessionConfig));
-    const configPtr = Deno.UnsafePointer.of(configBytes);
-    if (configPtr === null) {
-      throw new Error("failed to get pointer for step session config");
-    }
+    const configPtr = pointerTo(configBytes, "step session config");
 
     this.sessionHandle = this.lib.symbols.loadgen_step_session_create(configPtr);
     if (this.sessionHandle === null) {
@@ -56,18 +43,13 @@ export class LoadgenStepFFI {
   async execute(stepRequest: StepRequest): Promise<StepResponse> {
     const session = this.requireSessionHandle();
     const reqBytes = toCStringBytes(JSON.stringify(stepRequest));
-    const reqPtr = Deno.UnsafePointer.of(reqBytes);
-    if (reqPtr === null) {
-      throw new Error("failed to get pointer for step request");
-    }
+    const reqPtr = pointerTo(reqBytes, "step request");
 
     const responsePtr = await this.lib.symbols.loadgen_step_execute(session, reqPtr);
     if (responsePtr === null) {
       throw new Error(this.lastError() ?? "loadgen_step_execute failed");
     }
-    const json = readCString(responsePtr);
-    this.lib.symbols.loadgen_free_string(responsePtr);
-    return JSON.parse(json) as StepResponse;
+    return JSON.parse(takeString(this.lib, responsePtr)) as StepResponse;
   }
 
   snapshot(): Record<string, unknown> {
@@ -76,9 +58,7 @@ export class LoadgenStepFFI {
     if (ptr === null) {
       throw new Error(this.lastError() ?? "loadgen_step_snapshot failed");
     }
-    const json = readCString(ptr);
-    this.lib.symbols.loadgen_free_string(ptr);
-    return JSON.parse(json) as Record<string, unknown>;
+    return JSON.parse(takeString(this.lib, ptr)) as Record<string, unknown>;
   }
 
   reset(): void {
@@ -95,13 +75,7 @@ export class LoadgenStepFFI {
   }
 
   private lastError(): string | null {
-    const ptr = this.lib.symbols.loadgen_last_error();
-    if (ptr === null) {
-      return null;
-    }
-    const msg = readCString(ptr);
-    this.lib.symbols.loadgen_free_string(ptr);
-    return msg;
+    return lastError(this.lib);
   }
 
   private requireSessionHandle(): Deno.PointerValue {
