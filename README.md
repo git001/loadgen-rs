@@ -667,8 +667,8 @@ Full documentation: `docs/distributed-mode.md`
 | tokio, tokio-util | Async runtime |
 | h2, http, httparse | HTTP/2 client + HTTP/1.1 raw driver |
 | bytes, futures-util | Byte buffers + stream utilities |
-| tokio-rustls, rustls | TLS (ring crypto backend, TLS 1.2 + 1.3) |
-| rustls-pemfile, webpki-roots | PEM parsing + Mozilla CA roots |
+| tokio-rustls, rustls | TLS (aws-lc-rs crypto backend, TLS 1.2 + 1.3, X25519MLKEM768 key exchange preferred) |
+| webpki-roots | Mozilla CA roots (PEM parsing via rustls-pki-types) |
 | quinn, h3, h3-quinn | HTTP/3 / QUIC backend |
 | clap | CLI parsing (derive) |
 | hdrhistogram | Latency statistics (p50/p90/p99) |
@@ -685,6 +685,6 @@ Full documentation: `docs/distributed-mode.md`
 | Crate | Purpose |
 |-------|---------|
 | loadgen-rs | Core library (path dependency) |
-| reqwest | Step-level HTTP client (rustls-tls, cookies, HTTP/2, HTTP/3) |
+| reqwest | Step-level HTTP client (rustls/aws-lc-rs, system trust store, cookies, HTTP/2, HTTP/3) |
 | tokio | Async runtime for step execution |
 | serde, serde_json | FFI JSON interface |

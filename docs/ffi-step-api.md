@@ -45,6 +45,12 @@ void  loadgen_free_string(char* ptr);
 }
 ```
 
+TLS trust: the step client verifies servers against the **system trust
+store** (via `rustls-platform-verifier`, e.g. `/etc/ssl/certs` on Linux),
+unlike the batch runner (`loadgen-rs` CLI, `loadgen_run_json`), which uses
+the Mozilla roots from `webpki-roots`. `tls_ca` (PEM bundle or DER) is
+added to the system roots; `insecure: true` skips verification.
+
 ## Step Request JSON
 
 ```json

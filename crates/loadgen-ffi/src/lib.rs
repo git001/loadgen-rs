@@ -273,11 +273,15 @@ fn add_custom_ca(
     let bytes =
         std::fs::read(path).map_err(|e| format!("failed to read tls_ca '{}': {e}", path))?;
 
-    if let Ok(cert) = reqwest::Certificate::from_pem(&bytes) {
-        return Ok(builder.add_root_certificate(cert));
+    // all certificates of a PEM bundle, as the core's --tls-ca; added to
+    // the system trust store, not instead of it
+    if let Ok(certs) = reqwest::Certificate::from_pem_bundle(&bytes)
+        && !certs.is_empty()
+    {
+        return Ok(builder.tls_certs_merge(certs));
     }
     if let Ok(cert) = reqwest::Certificate::from_der(&bytes) {
-        return Ok(builder.add_root_certificate(cert));
+        return Ok(builder.tls_certs_merge([cert]));
     }
 
     Err(format!(
@@ -299,7 +303,7 @@ fn build_client(
     cookie_jar: Option<Arc<Jar>>,
 ) -> Result<Client, String> {
     let mut builder = reqwest::Client::builder()
-        .danger_accept_invalid_certs(config.insecure)
+        .tls_danger_accept_invalid_certs(config.insecure)
         .connect_timeout(Duration::from_secs_f64(config.connect_timeout_s))
         .timeout(Duration::from_secs_f64(config.request_timeout_s))
         .redirect(redirect_policy(policy));
