@@ -257,7 +257,7 @@ pub fn print_summary(report: &RunReport) {
     println!("============================");
 }
 
-fn format_connect_addrs(connect_addr_counts: &std::collections::HashMap<String, u64>) -> String {
+fn format_connect_addrs(connect_addr_counts: &std::collections::BTreeMap<String, u64>) -> String {
     if connect_addr_counts.is_empty() {
         return String::new();
     }
@@ -311,7 +311,7 @@ fn format_rate(bytes_per_sec: f64) -> String {
 mod tests {
     use super::*;
     use crate::metrics::RunReport;
-    use std::collections::HashMap;
+    use std::collections::BTreeMap;
 
     fn sample_report() -> RunReport {
         RunReport {
@@ -332,7 +332,7 @@ mod tests {
             requests_completed: 1,
             ok: 1,
             err_total: 0,
-            status_counts: HashMap::from([(200u16, 1u64)]),
+            status_counts: BTreeMap::from([(200u16, 1u64)]),
             status_2xx: 1,
             status_3xx: 0,
             status_4xx: 0,
@@ -367,7 +367,7 @@ mod tests {
             connect_stdev_us: 0.0,
             connect_v4_count: 1,
             connect_v6_count: 0,
-            connect_addr_counts: HashMap::from([("127.0.0.1:443".to_string(), 1u64)]),
+            connect_addr_counts: BTreeMap::from([("127.0.0.1:443".to_string(), 1u64)]),
             err_connect: 0,
             err_tls: 0,
             err_timeout: 0,
@@ -391,5 +391,21 @@ mod tests {
             "elapsed_s,started_rps,rps_target_achieved_pct,connect_v4_count,connect_v6_count,connect_addrs,refused_retries,hist_clamped"
         ));
         assert!(data.ends_with(",100.00,100.00,1,0,127.0.0.1:443=1,0,0"));
+    }
+
+    #[test]
+    fn jsonl_map_fields_are_sorted() {
+        let mut report = sample_report();
+        report.status_counts = BTreeMap::from([(503, 1), (200, 5), (404, 2)]);
+        report.connect_addr_counts = BTreeMap::from([
+            ("[::1]:443".to_string(), 1),
+            ("127.0.0.2:443".to_string(), 1),
+            ("127.0.0.1:443".to_string(), 1),
+        ]);
+        let json = format_jsonl(&report).expect("format_jsonl should succeed");
+        assert!(json.contains(r#""status_counts":{"200":5,"404":2,"503":1}"#));
+        assert!(json.contains(
+            r#""connect_addr_counts":{"127.0.0.1:443":1,"127.0.0.2:443":1,"[::1]:443":1}"#
+        ));
     }
 }

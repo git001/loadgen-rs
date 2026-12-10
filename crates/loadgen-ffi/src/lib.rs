@@ -4,7 +4,7 @@
 // contract in docs/ffi-contract.md.
 #![allow(clippy::not_unsafe_ptr_arg_deref)]
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::ffi::{CStr, CString, c_char, c_void};
 use std::ptr;
 use std::sync::{Arc, Mutex, OnceLock};
@@ -117,7 +117,8 @@ struct StepResponse {
     ttfb_us: Option<u64>,
     bytes_in: u64,
     bytes_out: u64,
-    headers: HashMap<String, String>,
+    /// sorted by name: stable JSON
+    headers: BTreeMap<String, String>,
     body: Option<String>,
     body_truncated: bool,
     redirect_count: u32,
@@ -137,7 +138,7 @@ impl StepResponse {
             ttfb_us: None,
             bytes_in: 0,
             bytes_out: 0,
-            headers: HashMap::new(),
+            headers: BTreeMap::new(),
             body: None,
             body_truncated: false,
             redirect_count: 0,
@@ -389,8 +390,8 @@ fn rebuild_step_session(session: &mut StepSessionHandle) -> Result<(), String> {
     Ok(())
 }
 
-fn collect_response_headers(headers: &HeaderMap) -> HashMap<String, String> {
-    let mut out: HashMap<String, String> = HashMap::new();
+fn collect_response_headers(headers: &HeaderMap) -> BTreeMap<String, String> {
+    let mut out: BTreeMap<String, String> = BTreeMap::new();
     for (name, value) in headers {
         let key = name.as_str().to_string();
         let value_str = value.to_str().unwrap_or_default().to_string();
@@ -547,7 +548,7 @@ async fn execute_native_step(
     let headers = if config.response_headers {
         collect_response_headers(response.headers())
     } else {
-        HashMap::new()
+        BTreeMap::new()
     };
 
     let body_bytes = response.bytes().await.map_err(|e| StepExecError {

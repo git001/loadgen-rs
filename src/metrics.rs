@@ -1,4 +1,4 @@
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::net::SocketAddr;
 use std::time::Duration;
 
@@ -198,7 +198,7 @@ pub struct RunReport {
     pub requests_completed: u64,
     pub ok: u64,
     pub err_total: u64,
-    pub status_counts: HashMap<u16, u64>,
+    pub status_counts: BTreeMap<u16, u64>,
     pub status_2xx: u64,
     pub status_3xx: u64,
     pub status_4xx: u64,
@@ -242,7 +242,7 @@ pub struct RunReport {
     pub connect_stdev_us: f64,
     pub connect_v4_count: u64,
     pub connect_v6_count: u64,
-    pub connect_addr_counts: HashMap<String, u64>,
+    pub connect_addr_counts: BTreeMap<String, u64>,
 
     // Errors
     pub err_connect: u64,
@@ -334,8 +334,8 @@ pub fn merge_metrics(
     let mut bytes_out = 0u64;
     let mut connect_v4_count = 0u64;
     let mut connect_v6_count = 0u64;
-    let mut connect_addr_counts: HashMap<String, u64> = HashMap::new();
-    let mut status_counts: HashMap<u16, u64> = HashMap::new();
+    let mut connect_addr_counts: BTreeMap<String, u64> = BTreeMap::new();
+    let mut status_counts: BTreeMap<u16, u64> = BTreeMap::new();
     let mut tls_protocol: Option<String> = None;
     let mut tls_cipher: Option<String> = None;
 
@@ -534,8 +534,8 @@ pub fn merge_distributed_reports(reports: Vec<RunReport>) -> Result<RunReport, S
     let mut bytes_out = 0u64;
     let mut connect_v4_count = 0u64;
     let mut connect_v6_count = 0u64;
-    let mut connect_addr_counts: HashMap<String, u64> = HashMap::new();
-    let mut status_counts: HashMap<u16, u64> = HashMap::new();
+    let mut connect_addr_counts: BTreeMap<String, u64> = BTreeMap::new();
+    let mut status_counts: BTreeMap<u16, u64> = BTreeMap::new();
     let mut elapsed_s: f64 = 0.0;
     let mut total_clients: usize = 0;
     let mut total_threads: usize = 0;
