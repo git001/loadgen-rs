@@ -693,6 +693,12 @@ async fn run_lane_once(
     let mut tls_cipher = None;
     let mut retries = 0u32;
 
+    // the server closed it after the last response: connect again instead
+    // of counting a failed request
+    if conn.as_ref().is_some_and(Connection::is_closed) {
+        conn = None;
+    }
+
     let result = loop {
         if conn.is_none() {
             let connect_start = Instant::now();

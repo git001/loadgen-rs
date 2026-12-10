@@ -235,6 +235,15 @@ impl Connection {
         }
     }
 
+    /// Whether the server closed the connection after the last response, so
+    /// that the next request needs a new one (HTTP/1.1 `Connection: close`).
+    pub fn is_closed(&self) -> bool {
+        match self {
+            Connection::H1Raw(c) => c.is_closed(),
+            Connection::H2(_) | Connection::H3(_) => false,
+        }
+    }
+
     pub async fn send_request(
         &mut self,
         config: &RequestConfig,

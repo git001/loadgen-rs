@@ -64,6 +64,13 @@ impl H1RawConnection {
         self.remote_addr
     }
 
+    /// Whether the server closed the connection after the last response
+    /// (`Connection: close`, HTTP/1.0 without keep-alive, or a body read to
+    /// EOF): the next request needs a new connection.
+    pub fn is_closed(&self) -> bool {
+        self.stream.is_none()
+    }
+
     pub fn prepare_request_template(&mut self, config: &RequestConfig) {
         if self.request_head.is_none() {
             self.request_head = Some(build_request_head(
@@ -114,7 +121,13 @@ impl H1RawConnection {
             }
             stream.flush().await.map_err(classify_io_error)?;
 
-            let (status, content_length, chunked, ttfb_us) = self.read_response_head(start).await?;
+            let ResponseHead {
+                status,
+                content_length,
+                chunked,
+                close,
+                ttfb_us,
+            } = self.read_response_head(start).await?;
             let method_is_head = config.method == http::Method::HEAD;
             let has_no_body = method_is_head || status / 100 == 1 || status == 204 || status == 304;
 
@@ -130,6 +143,13 @@ impl H1RawConnection {
                 self.stream = None;
                 bytes
             };
+            if close {
+                // the server closes it after this response (RFC 9112 9.6):
+                // the next request goes on a new connection
+                self.stream = None;
+                self.read_buf.clear();
+                self.read_pos = 0;
+            }
 
             let latency = start.elapsed();
             Ok::<RequestResult, RequestError>(RequestResult {
@@ -146,10 +166,7 @@ impl H1RawConnection {
             .map_err(|_| RequestError::timeout("Request timed out"))?
     }
 
-    async fn read_response_head(
-        &mut self,
-        start: Instant,
-    ) -> Result<(u16, Option<u64>, bool, u64), RequestError> {
+    async fn read_response_head(&mut self, start: Instant) -> Result<ResponseHead, RequestError> {
         let mut ttfb_us = None;
         let head_end = loop {
             if let Some(pos) = find_headers_end(self.buffered()) {
@@ -184,6 +201,10 @@ impl H1RawConnection {
 
         let mut content_length = None;
         let mut chunked = false;
+        // HTTP/1.0 closes unless the server says keep-alive (RFC 9112 9.3)
+        let http10 = res.version == Some(0);
+        let mut conn_close = false;
+        let mut conn_keep_alive = false;
         for h in res.headers {
             if h.name.eq_ignore_ascii_case("content-length") {
                 if let Ok(v) = std::str::from_utf8(h.value)
@@ -195,11 +216,20 @@ impl H1RawConnection {
                 && contains_chunked_token(h.value)
             {
                 chunked = true;
+            } else if h.name.eq_ignore_ascii_case("connection") {
+                conn_close |= has_token(h.value, b"close");
+                conn_keep_alive |= has_token(h.value, b"keep-alive");
             }
         }
 
         self.consume(head_end);
-        Ok((status, content_length, chunked, ttfb_us))
+        Ok(ResponseHead {
+            status,
+            content_length,
+            chunked,
+            close: conn_close || (http10 && !conn_keep_alive),
+            ttfb_us,
+        })
     }
 
     async fn read_content_length_body(
@@ -367,6 +397,16 @@ impl H1RawConnection {
             self.read_pos = 0;
         }
     }
+}
+
+/// What the response head says about the body and the connection.
+struct ResponseHead {
+    status: u16,
+    content_length: Option<u64>,
+    chunked: bool,
+    /// The server closes the connection after this response.
+    close: bool,
+    ttfb_us: u64,
 }
 
 pub struct H1RawFactory {
@@ -564,6 +604,14 @@ fn contains_chunked_token(value: &[u8]) -> bool {
     value.windows(7).any(|w| w.eq_ignore_ascii_case(b"chunked"))
 }
 
+/// Whether a comma-separated header value lists `token`, case ignored
+/// (e.g. `Connection: keep-alive, Close`).
+fn has_token(value: &[u8], token: &[u8]) -> bool {
+    value
+        .split(|b| *b == b',')
+        .any(|part| part.trim_ascii().eq_ignore_ascii_case(token))
+}
+
 fn find_headers_end(buf: &[u8]) -> Option<usize> {
     buf.windows(4)
         .position(|w| w == b"\r\n\r\n")
@@ -594,5 +642,21 @@ fn classify_io_error(e: std::io::Error) -> RequestError {
                 RequestError::http(e.to_string())
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::has_token;
+
+    #[test]
+    fn connection_tokens() {
+        assert!(has_token(b"close", b"close"));
+        assert!(has_token(b"Close", b"close"));
+        assert!(has_token(b"keep-alive, close", b"close"));
+        assert!(has_token(b" upgrade ,CLOSE ", b"close"));
+        assert!(!has_token(b"keep-alive", b"close"));
+        assert!(!has_token(b"closed", b"close"));
+        assert!(!has_token(b"", b"close"));
     }
 }
