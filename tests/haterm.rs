@@ -356,3 +356,83 @@ fn h1_post_is_not_retried_after_idle_close() {
     assert_eq!(r.refused_retries, 0, "{r:?}");
     assert!(r.err_total > 0, "{r:?}");
 }
+
+/// The counters of a run with --bad-<name> options add up, and the good
+/// clients have no errors.
+fn assert_bad_run_consistent(r: &RunReport) -> &loadgen_rs::bad::BadSummary {
+    let bad = r.bad_run.as_ref().expect("bad counters reported");
+    assert_eq!(
+        r.requests_completed,
+        r.ok + r.err_total + bad.bad_total,
+        "completed = ok + err + bad: {r:?}"
+    );
+    assert_eq!(bad.good.err_total, 0, "good clients fail: {r:?}");
+    assert_eq!(bad.good.ok, bad.good.requests, "{r:?}");
+    assert!(bad.unexpected_reasons.is_empty(), "{r:?}");
+    bad
+}
+
+#[test]
+fn h1_cancel_closes_the_connection_and_good_clients_stay_clean() {
+    let Some(ht) = Haterm::start(None, None) else {
+        return;
+    };
+    let r = run(
+        json!({"url": ht.clear_url("s=256k"), "protocol": "h1"}),
+        json!({"requests": 400, "clients": 8, "seed": 1,
+               "bad_share": 0.5, "bad_cancel": 0.5}),
+    );
+    let bad = assert_bad_run_consistent(&r);
+    let cancel = bad.bad.cancel.as_ref().expect("cancel counters");
+    assert!(cancel.sent > 0, "{r:?}");
+    assert_eq!(cancel.unexpected, 0, "{r:?}");
+    assert!(bad.good.requests > 0, "{r:?}");
+    assert_eq!(r.err_total, 0, "{r:?}");
+    // each cancel closes its connection; a new one follows, but not after
+    // the last cancel of each of the 4 bad clients
+    assert!(
+        r.connect_v4_count + 4 >= 8 + cancel.sent - cancel.completed,
+        "a new connection after each cancel: {r:?}"
+    );
+}
+
+#[test]
+fn h2_cancel_resets_the_stream_and_keeps_the_connection() {
+    let Some(ht) = Haterm::start(None, None) else {
+        return;
+    };
+    let r = run(
+        json!({"url": ht.tls_url("s=256k"), "protocol": "h2", "insecure": true}),
+        json!({"requests": 400, "clients": 2, "max_streams": 8, "seed": 2,
+               "bad_cancel": 0.3}),
+    );
+    let bad = assert_bad_run_consistent(&r);
+    let cancel = bad.bad.cancel.as_ref().expect("cancel counters");
+    assert!(cancel.sent > 0, "{r:?}");
+    assert_eq!(cancel.unexpected, 0, "{r:?}");
+    assert_eq!(r.err_total, 0, "the other streams go on: {r:?}");
+    assert!(r.ok > 0, "{r:?}");
+    assert_eq!(
+        r.connect_v4_count, 2,
+        "RST_STREAM keeps the connection: {r:?}"
+    );
+}
+
+#[test]
+fn same_seed_disturbs_the_same_requests() {
+    let Some(ht) = Haterm::start(None, None) else {
+        return;
+    };
+    let base = json!({"url": ht.clear_url("s=16k"), "protocol": "h1"});
+    let load = json!({"requests": 200, "clients": 1, "seed": 42, "bad_cancel": 0.3});
+    let a = run(base.clone(), load.clone());
+    let b = run(base, load);
+    let sent = |r: &RunReport| {
+        let bad = assert_bad_run_consistent(r);
+        assert_eq!(bad.seed, 42);
+        bad.bad.cancel.as_ref().expect("cancel counters").sent
+    };
+    assert!(sent(&a) > 0);
+    assert_eq!(sent(&a), sent(&b), "{a:?} {b:?}");
+    assert_eq!(a.ok, b.ok);
+}

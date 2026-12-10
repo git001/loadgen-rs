@@ -20,6 +20,7 @@ use anyhow::{Result, bail};
 use serde::{Deserialize, Serialize};
 
 use crate::cli::Protocol;
+use crate::metrics::ErrorClass;
 
 /// Largest `--bad-cancel-after`: 1 TiB.
 const CANCEL_AFTER_MAX: u64 = 1 << 40;
@@ -30,6 +31,9 @@ const SLOW_SEND_GAP_MIN_S: f64 = 0.001;
 const SLOW_SEND_GAP_MAX_S: f64 = 60.0;
 /// `--bad-share` in parts per million, for an exact share of the clients.
 const SHARE_SCALE: u64 = 1_000_000;
+/// Without `--bad-cancel-after` and without a known body length, a cancel
+/// comes after a random 0..16 KiB of the body.
+const CANCEL_UNKNOWN_LEN: u64 = 16 * 1024;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize, clap::ValueEnum)]
 #[serde(rename_all = "kebab-case")]
@@ -200,6 +204,17 @@ pub enum BadKind {
 }
 
 impl BadKind {
+    /// Its name in the report (`unexpected_reasons` keys).
+    fn key(self) -> &'static str {
+        match self {
+            BadKind::Cancel => "cancel",
+            BadKind::SlowRead => "slow_read",
+            BadKind::SlowSend => "slow_send",
+            BadKind::Body(..) => "body",
+            BadKind::Drop(..) => "drop",
+        }
+    }
+
     fn option(self) -> &'static str {
         match self {
             BadKind::Cancel => "--bad-cancel",
@@ -213,11 +228,8 @@ impl BadKind {
     /// Faults loadgen-rs can already cause; the others fail at start.
     fn implemented(self) -> bool {
         match self {
-            BadKind::Cancel
-            | BadKind::SlowRead
-            | BadKind::SlowSend
-            | BadKind::Body(..)
-            | BadKind::Drop(..) => false,
+            BadKind::Cancel => true,
+            BadKind::SlowRead | BadKind::SlowSend | BadKind::Body(..) | BadKind::Drop(..) => false,
         }
     }
 }
@@ -229,6 +241,40 @@ pub struct BadConfig {
     pub share: f64,
     /// The configured faults with their rates (> 0 or given as 0).
     kinds: Vec<(BadKind, f64)>,
+    cancel_after: Option<u64>,
+}
+
+/// What a disturbed request does: its fault and what it needs.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct BadAction {
+    pub kind: BadKind,
+    /// Random value of this request (e.g. where to cancel).
+    random: u64,
+    cancel_after: Option<u64>,
+}
+
+impl BadAction {
+    /// `cancel`: body bytes to read before cancelling. `--bad-cancel-after`,
+    /// else random below the announced body length (so it cancels inside
+    /// the body), else random below 16 KiB.
+    pub fn cancel_after(&self, content_length: Option<u64>) -> u64 {
+        match (self.cancel_after, content_length) {
+            (Some(after), _) => after,
+            (None, Some(0)) => 0,
+            (None, Some(len)) => self.random % len,
+            (None, None) => self.random % CANCEL_UNKNOWN_LEN,
+        }
+    }
+}
+
+/// How a disturbed request ended, if not with an error.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BadOutcome {
+    /// The fault was done as planned.
+    Done,
+    /// The response came complete before the fault could act (e.g. a body
+    /// shorter than where to cancel).
+    Completed,
 }
 
 impl BadArgs {
@@ -410,6 +456,7 @@ impl BadArgs {
             seed: self.seed.unwrap_or_else(random_seed),
             share,
             kinds,
+            cancel_after: self.bad_cancel_after,
         }))
     }
 }
@@ -480,6 +527,7 @@ impl BadConfig {
                     seed: mix(self.seed ^ mix(lane)),
                     index: 0,
                     cumulative: cumulative.clone(),
+                    cancel_after: self.cancel_after,
                 }
             })
             .collect()
@@ -508,6 +556,7 @@ pub struct LanePlan {
     index: u64,
     /// The faults with their cumulative rates.
     cumulative: Vec<(BadKind, f64)>,
+    cancel_after: Option<u64>,
 }
 
 impl LanePlan {
@@ -517,17 +566,24 @@ impl LanePlan {
     }
 
     /// The fault for the lane's next measured request, if any.
-    pub fn draw(&mut self) -> Option<BadKind> {
+    pub fn draw(&mut self) -> Option<BadAction> {
         if !self.bad {
             return None;
         }
         let index = self.index;
         self.index += 1;
-        let u = SplitMix64::new(self.seed ^ mix(index)).next_f64();
-        self.cumulative
+        let mut rng = SplitMix64::new(self.seed ^ mix(index));
+        let u = rng.next_f64();
+        let kind = self
+            .cumulative
             .iter()
             .find(|(_, upto)| u < *upto)
-            .map(|(kind, _)| *kind)
+            .map(|(kind, _)| *kind)?;
+        Some(BadAction {
+            kind,
+            random: rng.next_u64(),
+            cancel_after: self.cancel_after,
+        })
     }
 }
 
@@ -650,10 +706,29 @@ impl BadSummary {
         }
     }
 
-    /// A disturbed request.
-    pub fn record_sent(&mut self, kind: BadKind) {
+    /// A disturbed request and how it ended; an error is unexpected,
+    /// counted with its class as reason (e.g. `cancel.timeout`).
+    pub fn record(&mut self, kind: BadKind, outcome: Result<BadOutcome, ErrorClass>) {
         self.bad_total += 1;
-        self.bad.counts_mut(kind).sent += 1;
+        let counts = self.bad.counts_mut(kind);
+        counts.sent += 1;
+        match outcome {
+            Ok(BadOutcome::Done) => {}
+            Ok(BadOutcome::Completed) => counts.completed += 1,
+            Err(class) => {
+                counts.unexpected += 1;
+                let reason = match class {
+                    ErrorClass::Connect => "connect",
+                    ErrorClass::Tls => "tls",
+                    ErrorClass::Timeout => "timeout",
+                    ErrorClass::Http => "http",
+                };
+                *self
+                    .unexpected_reasons
+                    .entry(format!("{}.{reason}", kind.key()))
+                    .or_insert(0) += 1;
+            }
+        }
     }
 
     /// Adds the counters of `other` (seed and share stay).
@@ -689,7 +764,12 @@ mod tests {
     }
 
     fn config(seed: u64, share: f64, kinds: Vec<(BadKind, f64)>) -> BadConfig {
-        BadConfig { seed, share, kinds }
+        BadConfig {
+            seed,
+            share,
+            kinds,
+            cancel_after: None,
+        }
     }
 
     fn error(list: &[&str], protocol: Protocol) -> String {
@@ -756,7 +836,32 @@ mod tests {
 
     #[test]
     fn faults_not_built_yet_fail_at_start() {
-        assert!(error(&["--bad-cancel", "0.1"], Protocol::H1).contains("not implemented yet"));
+        assert!(error(&["--bad-drop", "0.1"], Protocol::H1).contains("not implemented yet"));
+        assert!(check(&["--bad-cancel", "0.1"], Protocol::H2).is_ok());
+    }
+
+    #[test]
+    fn cancel_point() {
+        let action = |after, random| BadAction {
+            kind: BadKind::Cancel,
+            random,
+            cancel_after: after,
+        };
+        assert_eq!(action(Some(5), 99).cancel_after(Some(3)), 5);
+        assert_eq!(action(None, 99).cancel_after(Some(10)), 9);
+        assert_eq!(action(None, 99).cancel_after(Some(0)), 0);
+        assert_eq!(action(None, 99).cancel_after(None), 99);
+        assert_eq!(action(None, CANCEL_UNKNOWN_LEN + 1).cancel_after(None), 1);
+        // always inside a known body
+        for random in 0..1000 {
+            assert!(action(None, random).cancel_after(Some(64)) < 64);
+        }
+        let mut plan = config(3, 1.0, vec![(BadKind::Cancel, 1.0)])
+            .lane_plans(0, 1, 1)
+            .remove(0);
+        let a = plan.draw().expect("drawn");
+        let b = plan.draw().expect("drawn");
+        assert_ne!(a.random, b.random, "random per request");
     }
 
     #[test]
@@ -814,7 +919,7 @@ mod tests {
 
     fn draws(cfg: &BadConfig, lane_base: usize, n: usize) -> Vec<Option<BadKind>> {
         let mut plan = cfg.lane_plans(lane_base, 1, 1).remove(0);
-        (0..n).map(|_| plan.draw()).collect()
+        (0..n).map(|_| plan.draw().map(|a| a.kind)).collect()
     }
 
     #[test]
@@ -872,12 +977,11 @@ mod tests {
         let mut a = cfg.new_summary();
         a.record_good(true);
         a.record_good(false);
-        a.record_sent(BadKind::Cancel);
+        a.record(BadKind::Cancel, Ok(BadOutcome::Done));
         let mut b = cfg.new_summary();
         b.record_good(true);
-        b.record_sent(BadKind::Cancel);
-        b.record_sent(BadKind::Drop(DropMode::Close));
-        b.unexpected_reasons.insert("no_close".to_string(), 1);
+        b.record(BadKind::Cancel, Err(ErrorClass::Timeout));
+        b.record(BadKind::Drop(DropMode::Close), Ok(BadOutcome::Completed));
         a.add(&b);
 
         assert_eq!(a.seed, 11);
@@ -892,11 +996,13 @@ mod tests {
         );
         assert_eq!(a.bad.cancel.as_ref().map(|c| c.sent), Some(2));
         assert_eq!(a.bad.drop.get("close").map(|c| c.sent), Some(1));
-        assert_eq!(a.unexpected_reasons.get("no_close"), Some(&1));
+        assert_eq!(a.bad.cancel.as_ref().map(|c| c.unexpected), Some(1));
+        assert_eq!(a.bad.drop.get("close").map(|c| c.completed), Some(1));
+        assert_eq!(a.unexpected_reasons.get("cancel.timeout"), Some(&1));
 
         let json = serde_json::to_value(&a).expect("serializable");
         assert_eq!(json["bad"]["cancel"]["sent"], 2);
-        assert_eq!(json["bad"]["cancel"]["unexpected"], 0);
+        assert_eq!(json["bad"]["cancel"]["unexpected"], 1);
         assert_eq!(json["bad"]["drop"]["close"]["sent"], 1);
         assert!(
             json["bad"].get("slow_read").is_none(),

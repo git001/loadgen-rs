@@ -22,6 +22,11 @@ export interface BenchConfig {
   request_timeout_s?: number;
   /** As `--retry-refused`: resend requests the server did not process (H2), 0 = never. */
   retry_refused?: number;
+  /** Badly behaving clients (as `--seed`, `--bad-share`, `--bad-cancel`, ...). */
+  seed?: number;
+  bad_share?: number;
+  bad_cancel?: number;
+  bad_cancel_after?: number;
   rps?: number;
   insecure?: boolean;
   tls_ciphers?: string;
@@ -65,6 +70,13 @@ export interface RunReport {
   /** Latency/TTFB/connect values above 1 h, recorded as 1 h; absent in older reports. */
   hist_clamped?: number;
   elapsed_s: number;
+  /** Only with --bad-<name> options (badly behaving clients). */
+  seed?: number;
+  bad_share?: number;
+  bad_total?: number;
+  good?: { requests: number; ok: number; err_total: number };
+  bad?: Record<string, unknown>;
+  unexpected_reasons?: Record<string, number>;
   [key: string]: unknown;
 }
 

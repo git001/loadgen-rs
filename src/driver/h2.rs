@@ -6,6 +6,8 @@ use rustls::pki_types::ServerName;
 use tokio::net::{TcpSocket, TcpStream};
 use tokio_rustls::TlsConnector;
 
+use crate::bad::{BadAction, BadOutcome};
+
 use super::{
     IpVersion, RequestConfig, RequestError, RequestResult, Retry, TlsInfo,
     maybe_enable_tcp_quickack, tls_info_from_rustls_conn,
@@ -127,6 +129,66 @@ impl H2Connection {
                 bytes_in,
                 bytes_out,
             })
+        };
+
+        tokio::time::timeout(config.request_timeout, fut)
+            .await
+            .map_err(|_| RequestError::timeout("Request timed out"))?
+    }
+}
+
+impl H2Connection {
+    /// `--bad-cancel`: reads the response body up to the cancel point, then
+    /// resets the stream with `RST_STREAM(CANCEL)`; the connection stays
+    /// and carries further requests.
+    pub async fn send_cancel(
+        &mut self,
+        config: &RequestConfig,
+        action: BadAction,
+    ) -> Result<BadOutcome, RequestError> {
+        self.prepare_request_template(config);
+        let request = self
+            .request_template
+            .clone()
+            .expect("h2 request template should be prepared");
+        let request_body = self.request_body.clone();
+        let end_of_stream = self.end_of_stream;
+
+        let fut = async {
+            let (response_fut, mut send_stream) = self
+                .sender
+                .send_request(request, end_of_stream)
+                .map_err(classify_h2_open_error)?;
+            if let Some(body) = request_body {
+                send_stream
+                    .send_data(body, true)
+                    .map_err(classify_h2_stream_error)?;
+            }
+
+            let response = response_fut.await.map_err(classify_h2_stream_error)?;
+            let content_length = response
+                .headers()
+                .get(http::header::CONTENT_LENGTH)
+                .and_then(|v| v.to_str().ok())
+                .and_then(|v| v.trim().parse::<u64>().ok());
+            let cancel_after = action.cancel_after(content_length);
+            let mut recv = response.into_body();
+            let mut received = 0u64;
+            while received < cancel_after {
+                let Some(chunk) = recv.data().await else {
+                    return Ok(BadOutcome::Completed);
+                };
+                let chunk = chunk.map_err(classify_h2_stream_error)?;
+                received += chunk.len() as u64;
+                recv.flow_control()
+                    .release_capacity(chunk.len())
+                    .map_err(classify_h2_stream_error)?;
+            }
+            if recv.is_end_stream() {
+                return Ok(BadOutcome::Completed);
+            }
+            send_stream.send_reset(h2::Reason::CANCEL);
+            Ok(BadOutcome::Done)
         };
 
         tokio::time::timeout(config.request_timeout, fut)

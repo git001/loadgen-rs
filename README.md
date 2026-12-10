@@ -214,6 +214,55 @@ loadgen-rs -n 100 -c 4 -k --alpn-list=h2 https://self-signed.example.com/
 | `--no-human` | Suppress human-readable summary, emit only machine output | false |
 | `--tail-friendly` | Favor p99/latency fairness over peak throughput | false |
 | `--metrics-sample <N>` | Record latency/TTFB for every Nth success (1 = all) | 1 |
+| `--bad-cancel <RATE>` | Badly behaving clients: cancel this share of requests in the response (H2 `RST_STREAM(CANCEL)`, H1 close); see below | — |
+| `--bad-cancel-after <BYTES>` | Cancel after this many body bytes (0 = right after the head) | random inside the body |
+| `--bad-share <FRAC>` | Share of the clients (connections) that behave badly | 1.0 |
+| `--seed <N>` | Seed for the faults | random, reported |
+
+### Badly Behaving Clients
+
+`--bad-<name> RATE` options make clients misbehave on purpose, countably and repeatably, to
+show that a server detects and cleans up each fault while the good clients next to them get
+through. HTTP/1.1 and HTTP/2; options that do not apply (HTTP/3, …) fail at start.
+
+- Each request of a bad client gets at most one fault, drawn weighted by the rates (their sum
+  is at most 1.0). Only measured requests are disturbed (not during warm-up).
+- `--bad-share FRAC`: exactly `floor(n * FRAC)` of the first n clients are bad, spread evenly;
+  all streams of a bad HTTP/2 connection are. The others behave.
+- `--seed N`: each lane draws from its own generator (seed and lane index): the same seed and
+  options disturb the same requests of each lane. With `-D` the number of requests depends on
+  the run time; use `-n` (and `-t 1`) to repeat a run exactly.
+- A disturbed request is counted in `requests_completed` and `bad_total`, not in `ok`,
+  `err_*`, the latencies or `status_counts`: `requests_completed = ok + err_total + bad_total`.
+
+Faults:
+
+- `--bad-cancel RATE`: cancels the response after `--bad-cancel-after` body bytes (default:
+  random below the `content-length`, else below 16 KiB). HTTP/2: `RST_STREAM(CANCEL)`, the
+  connection carries on; HTTP/1.1: the connection is closed (RST when unread data is left)
+  and the next request connects anew.
+- Planned: `--bad-slow-read`, `--bad-slow-send`, `--bad-body`, `--bad-drop` (accepted, but fail
+  at start as not implemented yet).
+
+Report fields, only with `--bad-<name>` options:
+
+```json
+{
+  "seed": 1, "bad_share": 0.5, "bad_total": 71,
+  "good": { "requests": 261, "ok": 261, "err_total": 0 },
+  "bad": { "cancel": { "sent": 71, "completed": 0, "ended_by_server": 0, "unexpected": 0 } },
+  "unexpected_reasons": {}
+}
+```
+
+- `good`: requests of the good clients; with a sound server `err_total` is 0.
+- `bad.<fault>` (`body` and `drop` per mode): `sent` requests chosen for the fault;
+  `completed` the response was complete before the fault could act (e.g. a body shorter
+  than the cancel point); `ended_by_server` the server ended it; `status` (if any) the
+  statuses it answered; `unexpected` it failed otherwise, with the reasons in
+  `unexpected_reasons` (`<fault>.<connect|tls|timeout|http>`).
+- The FFI config takes the same options as fields (`seed`, `bad_share`, `bad_cancel`,
+  `bad_cancel_after`, …; durations in seconds with `_s`).
 
 ## Output Format
 
@@ -292,7 +341,9 @@ Latency, TTFB and connect histograms hold values up to 1 hour; larger values are
 1 hour and counted in `hist_clamped` (then `*_max_us` is a lower bound).
 
 Optional fields (omitted when absent): `h3_backend`, `rps_target`, `rps_target_achieved_pct`,
-`latency_hist_b64`, `ttfb_hist_b64`, `connect_hist_b64` (V2-Deflate base64 histograms for distributed merge).
+`latency_hist_b64`, `ttfb_hist_b64`, `connect_hist_b64` (V2-Deflate base64 histograms for distributed merge),
+`seed`, `bad_share`, `bad_total`, `good`, `bad`, `unexpected_reasons` (with `--bad-<name>`, see
+[Badly Behaving Clients](#badly-behaving-clients)).
 
 ### CSV
 

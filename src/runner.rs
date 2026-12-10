@@ -7,7 +7,7 @@ use std::time::{Duration, Instant};
 
 use futures_util::stream::{FuturesUnordered, StreamExt};
 
-use crate::bad::{BadConfig, BadKind, LanePlan};
+use crate::bad::{BadAction, BadConfig, BadKind, BadOutcome, LanePlan};
 use crate::driver::{
     Connection, ConnectionFactory, RequestConfig, RequestError, RequestResult, Retry,
 };
@@ -552,7 +552,9 @@ async fn run_h3_client_actor(
         let done_now = Instant::now();
 
         match done.result {
-            Ok(result) => {
+            // HTTP/3 has no faults (rejected at start)
+            Ok(Done::Bad(..)) => {}
+            Ok(Done::Response(result)) => {
                 if conn.is_none() {
                     conn = done.conn;
                 }
@@ -600,7 +602,7 @@ async fn run_h3_lane_once(
     mut conn: Connection,
     measuring: bool,
 ) -> LaneCompletion {
-    let result = conn.send_request(&config).await;
+    let result = conn.send_request(&config).await.map(Done::Response);
     if result.is_err() {
         return LaneCompletion {
             lane_idx,
@@ -687,10 +689,17 @@ fn merge_worker_metrics(into: &mut WorkerMetrics, mut from: WorkerMetrics) {
     }
 }
 
+/// What a lane's request gave.
+enum Done {
+    Response(RequestResult),
+    /// A request with a fault (--bad-<name>).
+    Bad(BadOutcome),
+}
+
 struct LaneCompletion {
     lane_idx: usize,
     conn: Option<Connection>,
-    result: Result<RequestResult, RequestError>,
+    result: Result<Done, RequestError>,
     measuring: bool,
     connect_us: Option<u64>,
     connect_addr: Option<SocketAddr>,
@@ -713,7 +722,7 @@ async fn run_lane_once(
     config: Arc<RequestConfig>,
     measuring: bool,
     mut conn: Option<Connection>,
-    bad: Option<BadKind>,
+    bad: Option<BadAction>,
 ) -> LaneCompletion {
     let mut connect_us = None;
     let mut connect_addr = None;
@@ -745,11 +754,14 @@ async fn run_lane_once(
             }
         }
 
-        let result = conn
-            .as_mut()
-            .expect("lane connection should be available")
-            .send_request(&config)
-            .await;
+        let lane_conn = conn.as_mut().expect("lane connection should be available");
+        let result = match bad {
+            None => lane_conn.send_request(&config).await.map(Done::Response),
+            // boxed: keeps the larger fault futures out of this one
+            Some(action) => Box::pin(lane_conn.send_bad(&config, action))
+                .await
+                .map(Done::Bad),
+        };
         match &result {
             // the server did not process it: sent again, as a browser does
             Err(e) if e.retry != Retry::No && retries < config.retry_refused => {
@@ -762,7 +774,9 @@ async fn run_lane_once(
         }
     };
 
-    if result.is_err() {
+    // closed (by a fault, or by the server): dropped now, not when the
+    // lane sends its next request
+    if result.is_err() || conn.as_ref().is_some_and(Connection::is_closed) {
         conn = None;
     }
 
@@ -776,7 +790,7 @@ async fn run_lane_once(
         tls_protocol,
         tls_cipher,
         retries,
-        bad,
+        bad: bad.map(|action| action.kind),
     }
 }
 
@@ -963,8 +977,16 @@ async fn run_worker_loop(
         if let Some(kind) = done.bad {
             // disturbed on purpose: counted apart, not as ok/err
             worker_metrics.requests_completed += 1;
+            let outcome = match &done.result {
+                Ok(Done::Bad(outcome)) => Ok(*outcome),
+                Ok(Done::Response(..)) => Ok(BadOutcome::Completed),
+                Err(e) => {
+                    tracing::debug!("Unexpected end of a {kind:?} request: {e}");
+                    Err(e.class)
+                }
+            };
             if let Some(summary) = worker_metrics.bad.as_mut() {
-                summary.record_sent(kind);
+                summary.record(kind, outcome);
             }
             if done.result.is_err() {
                 conns[done.lane_idx] = None;
@@ -981,7 +1003,9 @@ async fn run_worker_loop(
         }
 
         match done.result {
-            Ok(result) => {
+            // counted above
+            Ok(Done::Bad(..)) => {}
+            Ok(Done::Response(result)) => {
                 if done.measuring {
                     let record_timing = if sample <= 1 {
                         true

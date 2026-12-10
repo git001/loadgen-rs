@@ -9,6 +9,7 @@ use bytes::Bytes;
 use rustls::ClientConnection;
 use tokio::net::TcpStream;
 
+use crate::bad::{BadAction, BadKind, BadOutcome};
 use crate::metrics::ErrorClass;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -257,6 +258,26 @@ impl Connection {
             Connection::H1Raw(c) => c.send_request(config).await,
             Connection::H2(c) => c.send_request(config).await,
             Connection::H3(c) => c.send_request(config).await,
+        }
+    }
+
+    /// Sends a request with a fault (`--bad-<name>`); the counting is the
+    /// caller's. Faults not built for a protocol are rejected at start.
+    pub async fn send_bad(
+        &mut self,
+        config: &RequestConfig,
+        action: BadAction,
+    ) -> Result<BadOutcome, RequestError> {
+        match (self, action.kind) {
+            (Connection::H1Raw(c), BadKind::Cancel) => c.send_cancel(config, action).await,
+            (Connection::H2(c), BadKind::Cancel) => c.send_cancel(config, action).await,
+            (Connection::H3(_), _)
+            | (_, BadKind::SlowRead | BadKind::SlowSend | BadKind::Body(..) | BadKind::Drop(..)) => {
+                Err(RequestError::http(format!(
+                    "fault {:?} is not built for this protocol",
+                    action.kind
+                )))
+            }
         }
     }
 }

@@ -12,6 +12,7 @@ use super::{
     IpVersion, RequestConfig, RequestError, RequestResult, Retry, TlsInfo,
     maybe_enable_tcp_quickack, tls_info_from_rustls_conn,
 };
+use crate::bad::{BadAction, BadOutcome};
 use crate::metrics::ErrorClass;
 
 #[derive(Debug)]
@@ -116,28 +117,7 @@ impl H1RawConnection {
         self.response_seen = false;
 
         let fut = async {
-            let stream = self
-                .stream
-                .as_mut()
-                .ok_or_else(|| RequestError::connect("raw h1 stream not connected"))?;
-
-            let head = self
-                .request_head
-                .as_ref()
-                .expect("raw h1 request head should be prepared");
-            if let Some(body) = &config.body {
-                // Single write: merge head + body to avoid extra syscall
-                let mut combined = Vec::with_capacity(head.len() + body.len());
-                combined.extend_from_slice(head);
-                combined.extend_from_slice(body);
-                stream
-                    .write_all(&combined)
-                    .await
-                    .map_err(classify_io_error)?;
-            } else {
-                stream.write_all(head).await.map_err(classify_io_error)?;
-            }
-            stream.flush().await.map_err(classify_io_error)?;
+            self.write_request(config).await?;
 
             let ResponseHead {
                 status,
@@ -182,6 +162,96 @@ impl H1RawConnection {
         let result = tokio::time::timeout(request_timeout, fut)
             .await
             .map_err(|_| RequestError::timeout("Request timed out"))?;
+        self.finish(result, waited, config)
+    }
+
+    /// `--bad-cancel`: reads the response body up to the cancel point, then
+    /// closes the connection (HTTP/1.1 has no other way; with unread data
+    /// the kernel sends RST instead of FIN). The next request connects anew.
+    pub async fn send_cancel(
+        &mut self,
+        config: &RequestConfig,
+        action: BadAction,
+    ) -> Result<BadOutcome, RequestError> {
+        self.prepare_request_template(config);
+        let start = Instant::now();
+        let waited = self.waited;
+        self.response_seen = false;
+
+        let fut = async {
+            self.write_request(config).await?;
+            let head = self.read_response_head(start).await?;
+            let has_no_body = config.method == http::Method::HEAD
+                || head.status / 100 == 1
+                || head.status == 204
+                || head.status == 304;
+            let cancel_after = action.cancel_after(head.content_length);
+
+            let completed = if has_no_body {
+                true
+            } else if let Some(len) = head.content_length {
+                if cancel_after >= len {
+                    self.read_content_length_body(len as usize, false).await?;
+                    true
+                } else {
+                    self.skip_body_bytes(cancel_after).await?
+                }
+            } else if head.chunked {
+                self.read_chunked_upto(cancel_after).await?
+            } else {
+                self.skip_body_bytes(cancel_after).await?
+            };
+            if completed {
+                let read_to_eof = !has_no_body && head.content_length.is_none() && !head.chunked;
+                if head.close || read_to_eof {
+                    self.close();
+                }
+                return Ok(BadOutcome::Completed);
+            }
+            self.close();
+            Ok(BadOutcome::Done)
+        };
+
+        let result = tokio::time::timeout(config.request_timeout, fut)
+            .await
+            .map_err(|_| RequestError::timeout("Request timed out"))?;
+        self.finish(result, waited, config)
+    }
+
+    /// Writes the request head and body.
+    async fn write_request(&mut self, config: &RequestConfig) -> Result<(), RequestError> {
+        let stream = self
+            .stream
+            .as_mut()
+            .ok_or_else(|| RequestError::connect("raw h1 stream not connected"))?;
+
+        let head = self
+            .request_head
+            .as_ref()
+            .expect("raw h1 request head should be prepared");
+        if let Some(body) = &config.body {
+            // Single write: merge head + body to avoid extra syscall
+            let mut combined = Vec::with_capacity(head.len() + body.len());
+            combined.extend_from_slice(head);
+            combined.extend_from_slice(body);
+            stream
+                .write_all(&combined)
+                .await
+                .map_err(classify_io_error)?;
+        } else {
+            stream.write_all(head).await.map_err(classify_io_error)?;
+        }
+        stream.flush().await.map_err(classify_io_error)
+    }
+
+    /// After a request: the connection waits idle for the next one; a
+    /// failed one may be sent again.
+    fn finish<T>(
+        &mut self,
+        result: Result<T, RequestError>,
+        waited: bool,
+        config: &RequestConfig,
+    ) -> Result<T, RequestError> {
         match result {
             Ok(r) => {
                 self.waited = true;
@@ -201,6 +271,60 @@ impl H1RawConnection {
                 Err(e)
             }
             Err(e) => Err(e),
+        }
+    }
+
+    /// Drops the connection; the next request connects anew.
+    fn close(&mut self) {
+        self.stream = None;
+        self.read_buf.clear();
+        self.read_pos = 0;
+    }
+
+    /// Reads at least `limit` body bytes (fewer at EOF), raw. Whether the
+    /// body ended (EOF) before.
+    async fn skip_body_bytes(&mut self, limit: u64) -> Result<bool, RequestError> {
+        let buffered = self.buffered().len();
+        self.consume(buffered);
+        let mut received = buffered as u64;
+        while received < limit {
+            let n = self.read_scratch(usize::MAX).await?;
+            if n == 0 {
+                return Ok(true);
+            }
+            received += n as u64;
+        }
+        Ok(false)
+    }
+
+    /// Reads a chunked body until `limit` data bytes or its end; whether
+    /// it ended before (then the connection is ready for the next request).
+    async fn read_chunked_upto(&mut self, limit: u64) -> Result<bool, RequestError> {
+        let mut received = 0u64;
+        loop {
+            let line_end = self.read_until_crlf().await?;
+            let chunk_size = parse_chunk_size(&self.buffered()[..line_end])?;
+            self.consume(line_end + 2);
+            if chunk_size == 0 {
+                loop {
+                    let trailer_end = self.read_until_crlf().await?;
+                    self.consume(trailer_end + 2);
+                    if trailer_end == 0 {
+                        return Ok(true);
+                    }
+                }
+            }
+            if received + chunk_size as u64 > limit {
+                // the cancel point is inside this chunk
+                self.ensure_buffer((limit - received) as usize).await?;
+                return Ok(false);
+            }
+            self.ensure_buffer(chunk_size + 2).await?;
+            if &self.buffered()[chunk_size..chunk_size + 2] != b"\r\n" {
+                return Err(RequestError::http("Invalid chunk terminator"));
+            }
+            received += chunk_size as u64;
+            self.consume(chunk_size + 2);
         }
     }
 
