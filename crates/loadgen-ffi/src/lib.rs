@@ -1,3 +1,9 @@
+// The `extern "C"` functions are entry points for foreign callers (Deno FFI),
+// never called from Rust: marking them `unsafe` changes nothing for those
+// callers. They check every pointer for NULL; the pointer rules are the FFI
+// contract in docs/ffi-contract.md.
+#![allow(clippy::not_unsafe_ptr_arg_deref)]
+
 use std::collections::HashMap;
 use std::ffi::{CStr, CString, c_char, c_void};
 use std::ptr;
@@ -25,18 +31,13 @@ enum StepProtocol {
     H3,
 }
 
-#[derive(Debug, Clone, Copy, Deserialize)]
+#[derive(Debug, Clone, Copy, Default, Deserialize)]
 #[serde(rename_all = "lowercase")]
 enum StepRedirectPolicy {
+    #[default]
     Follow,
     Error,
     Manual,
-}
-
-impl Default for StepRedirectPolicy {
-    fn default() -> Self {
-        Self::Follow
-    }
 }
 
 #[derive(Debug, Clone, Deserialize)]
