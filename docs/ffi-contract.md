@@ -23,8 +23,12 @@ Exports:
 Rules:
 
 - All returned `char*` values must be freed with `loadgen_free_string`.
-- `loadgen_create` returns `NULL` on error; call `loadgen_last_error`.
-- `loadgen_run` returns `NULL` on error; call `loadgen_last_error`.
+- `loadgen_create` returns `NULL` on error; call `loadgen_last_error`. It runs every check
+  of the config that needs no connection (URL and scheme, counts, durations, headers,
+  method, `--bad-*` options, TLS settings and CA file, DNS of the host), so a wrong config
+  fails here, not at `loadgen_run`.
+- `loadgen_run` returns `NULL` on error; call `loadgen_last_error`. It resolves the host
+  again, so a handle may be run more than once.
 - `loadgen_step_session_create` returns `NULL` on error; call `loadgen_last_error`.
 - `loadgen_step_execute` returns a structured step response (`ok` plus optional `error` object).
 - `loadgen_destroy(NULL)` and `loadgen_free_string(NULL)` are no-ops.

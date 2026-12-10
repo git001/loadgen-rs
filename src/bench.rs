@@ -7,7 +7,7 @@ use bytes::Bytes;
 use http::{HeaderName, HeaderValue};
 use serde::{Deserialize, Serialize};
 
-use crate::bad::BadArgs;
+use crate::bad::{BadArgs, BadConfig};
 use crate::cli::Protocol;
 use crate::driver::{ConnectionFactory, IpVersion, RequestConfig};
 use crate::metrics::RunReport;
@@ -169,6 +169,17 @@ pub struct RunPlan<'a> {
 }
 
 pub fn run_from_config(config: BenchConfig) -> Result<RunReport> {
+    Ok(run_prepared(prepare_config(&config)?))
+}
+
+/// Every check of a run from the JSON config, without connecting: the FFI
+/// calls it in `loadgen_create`, so a wrong config fails there, not at
+/// `loadgen_run`.
+pub fn check_config(config: &BenchConfig) -> Result<()> {
+    prepare_config(config).map(drop)
+}
+
+fn prepare_config(config: &BenchConfig) -> Result<PreparedRun> {
     let headers = parse_headers(&config.headers)?;
     let body = config
         .body
@@ -178,7 +189,7 @@ pub fn run_from_config(config: BenchConfig) -> Result<RunReport> {
         Some(v) => Some(duration_from_secs("duration_s", v)?),
         None => None,
     };
-    run_plan(RunPlan {
+    prepare_plan(RunPlan {
         protocol: config.protocol.into(),
         url: &config.url,
         method: &config.method,
@@ -210,6 +221,34 @@ pub fn run_from_config(config: BenchConfig) -> Result<RunReport> {
 
 /// Check the plan, build the connection factory, run and merge the report.
 pub fn run_plan(plan: RunPlan<'_>) -> Result<RunReport> {
+    Ok(run_prepared(prepare_plan(plan)?))
+}
+
+/// A checked run, ready to start: connection factory (DNS resolved, TLS
+/// configured) and request built, nothing connected yet.
+pub struct PreparedRun {
+    protocol: Protocol,
+    url: String,
+    tcp_quickack: bool,
+    factory: Arc<ConnectionFactory>,
+    request_config: Arc<RequestConfig>,
+    bad: Option<Arc<BadConfig>>,
+    clients: usize,
+    threads: usize,
+    max_streams: u32,
+    metrics_sample: u32,
+    requests: u64,
+    duration: Option<Duration>,
+    warm_up_time: Duration,
+    ramp_up_time: Duration,
+    rps: Option<f64>,
+    tail_friendly: bool,
+    export_histograms: bool,
+}
+
+/// Every check of `plan` (values, URL, method, headers, --bad-*, TLS, DNS),
+/// without connecting.
+pub fn prepare_plan(plan: RunPlan<'_>) -> Result<PreparedRun> {
     validate_plan(&plan)?;
     let protocol = plan.protocol;
     let url: http::Uri = plan.url.parse().context("Invalid URL")?;
@@ -219,22 +258,11 @@ pub fn run_plan(plan: RunPlan<'_>) -> Result<RunReport> {
         None => anyhow::bail!("URL must have a scheme (http:// or https://)"),
     }
 
-    maybe_warn_container_localhost_target(&url);
-    maybe_warn_tcp_quickack(protocol, plan.tcp_quickack);
-
     let method: http::Method = plan.method.parse().context("Invalid HTTP method")?;
     let bad = plan
         .bad
         .validate(protocol, &method, plan.body.is_some(), plan.request_timeout)?
         .map(Arc::new);
-    if let Some(bad) = &bad {
-        tracing::info!(
-            "Badly behaving clients: seed={} share={}",
-            bad.seed,
-            bad.share
-        );
-    }
-
     let ip_version = match (plan.v4, plan.v6) {
         (true, false) => Some(IpVersion::V4),
         (false, true) => Some(IpVersion::V6),
@@ -252,6 +280,40 @@ pub fn run_plan(plan: RunPlan<'_>) -> Result<RunReport> {
         retry_refused: plan.retry_refused,
     });
 
+    Ok(PreparedRun {
+        protocol,
+        url: plan.url.to_string(),
+        tcp_quickack: plan.tcp_quickack,
+        factory,
+        request_config,
+        bad,
+        clients: plan.clients,
+        threads: plan.threads,
+        max_streams: plan.max_streams,
+        metrics_sample: plan.metrics_sample,
+        requests: plan.requests,
+        duration: plan.duration,
+        warm_up_time: plan.warm_up_time,
+        ramp_up_time: plan.ramp_up_time,
+        rps: plan.rps,
+        tail_friendly: plan.tail_friendly,
+        export_histograms: plan.export_histograms,
+    })
+}
+
+/// Runs a prepared run and merges the report.
+pub fn run_prepared(plan: PreparedRun) -> RunReport {
+    let protocol = plan.protocol;
+    maybe_warn_container_localhost_target(&plan.request_config.url);
+    maybe_warn_tcp_quickack(protocol, plan.tcp_quickack);
+    if let Some(bad) = &plan.bad {
+        tracing::info!(
+            "Badly behaving clients: seed={} share={}",
+            bad.seed,
+            bad.share
+        );
+    }
+
     let (total_requests, mode_str) = if plan.duration.is_some() {
         (u64::MAX, "duration")
     } else {
@@ -265,8 +327,8 @@ pub fn run_plan(plan: RunPlan<'_>) -> Result<RunReport> {
     );
 
     let (worker_metrics, elapsed) = crate::runner::run_benchmark(
-        factory,
-        request_config,
+        plan.factory,
+        plan.request_config,
         plan.clients,
         plan.max_streams,
         plan.threads,
@@ -277,15 +339,15 @@ pub fn run_plan(plan: RunPlan<'_>) -> Result<RunReport> {
         plan.warm_up_time,
         plan.ramp_up_time,
         plan.rps,
-        bad.clone(),
+        plan.bad.clone(),
     );
 
-    Ok(crate::metrics::merge_metrics(
+    crate::metrics::merge_metrics(
         worker_metrics,
         elapsed,
         crate::metrics::ReportSettings {
             proto: &protocol.to_string(),
-            url: plan.url,
+            url: &plan.url,
             h3_backend: (protocol == Protocol::H3).then_some("quinn"),
             clients: plan.clients,
             threads: plan.threads,
@@ -297,8 +359,8 @@ pub fn run_plan(plan: RunPlan<'_>) -> Result<RunReport> {
             rps_target: plan.rps.map(|per_client| per_client * plan.clients as f64),
         },
         plan.export_histograms,
-        bad.as_deref(),
-    ))
+        plan.bad.as_deref(),
+    )
 }
 
 fn validate_plan(plan: &RunPlan<'_>) -> Result<()> {

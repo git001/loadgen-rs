@@ -629,7 +629,14 @@ pub extern "C" fn loadgen_step_abi_version() -> u32 {
 
 #[unsafe(no_mangle)]
 pub extern "C" fn loadgen_create(config_json: *const c_char) -> *mut c_void {
-    match std::panic::catch_unwind(|| parse_config(config_json)) {
+    // every check of the run here (URL, values, --bad-*, TLS, DNS), so a
+    // wrong config fails at create, not later at loadgen_run
+    let create = || {
+        let config = parse_config(config_json)?;
+        loadgen_rs::bench::check_config(&config).map_err(|e| format!("{e:#}"))?;
+        Ok::<_, String>(config)
+    };
+    match std::panic::catch_unwind(create) {
         Ok(Ok(config)) => {
             clear_last_error();
             let handle = Box::new(BenchHandle {
