@@ -4,6 +4,11 @@ use std::time::Duration;
 use clap::Parser;
 use http::{HeaderName, HeaderValue};
 
+/// clap needs the defaults as text; they must match
+/// `bench::DEFAULT_*_TIMEOUT_S` (test `cli_defaults_match`).
+const DEFAULT_CONNECT_TIMEOUT: &str = "10s";
+const DEFAULT_REQUEST_TIMEOUT: &str = "30s";
+
 /// h2load-compatible HTTP benchmark client supporting HTTP/1.1, HTTP/2, and HTTP/3.
 #[derive(Parser, Debug, Clone)]
 #[command(name = "loadgen-rs", version, about)]
@@ -58,11 +63,11 @@ pub struct Cli {
     pub v6: bool,
 
     /// Connection timeout
-    #[arg(long = "connect-timeout", default_value = "10s", value_parser = parse_duration)]
+    #[arg(long = "connect-timeout", default_value = DEFAULT_CONNECT_TIMEOUT, value_parser = parse_duration)]
     pub connect_timeout: Duration,
 
     /// Per-request timeout
-    #[arg(long = "request-timeout", default_value = "30s", value_parser = parse_duration)]
+    #[arg(long = "request-timeout", default_value = DEFAULT_REQUEST_TIMEOUT, value_parser = parse_duration)]
     pub request_timeout: Duration,
 
     /// Send a request again, at most this often, when the server did not
@@ -273,6 +278,20 @@ mod tests {
         ] {
             assert!(parse_duration(bad).is_err(), "{bad:?} must be rejected");
         }
+    }
+
+    #[test]
+    fn cli_defaults_match() {
+        use crate::bench::{DEFAULT_CONNECT_TIMEOUT_S, DEFAULT_REQUEST_TIMEOUT_S};
+        let cli = Cli::parse_from(["loadgen-rs", "http://localhost"]);
+        assert_eq!(
+            cli.connect_timeout,
+            Duration::from_secs_f64(DEFAULT_CONNECT_TIMEOUT_S)
+        );
+        assert_eq!(
+            cli.request_timeout,
+            Duration::from_secs_f64(DEFAULT_REQUEST_TIMEOUT_S)
+        );
     }
 
     #[test]

@@ -64,11 +64,11 @@ struct StepSessionConfig {
 }
 
 fn default_connect_timeout_s() -> f64 {
-    10.0
+    loadgen_rs::bench::DEFAULT_CONNECT_TIMEOUT_S
 }
 
 fn default_request_timeout_s() -> f64 {
-    30.0
+    loadgen_rs::bench::DEFAULT_REQUEST_TIMEOUT_S
 }
 
 fn default_cookie_jar() -> bool {

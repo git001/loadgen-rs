@@ -116,12 +116,18 @@ const fn default_max_streams() -> u32 {
     1
 }
 
+/// Default `--connect-timeout` / `connect_timeout_s`, also for the FFI step
+/// API. The CLI default string must match (test `cli_defaults_match`).
+pub const DEFAULT_CONNECT_TIMEOUT_S: f64 = 10.0;
+/// Default `--request-timeout` / `request_timeout_s`, as above.
+pub const DEFAULT_REQUEST_TIMEOUT_S: f64 = 30.0;
+
 const fn default_connect_timeout_s() -> f64 {
-    10.0
+    DEFAULT_CONNECT_TIMEOUT_S
 }
 
 const fn default_request_timeout_s() -> f64 {
-    30.0
+    DEFAULT_REQUEST_TIMEOUT_S
 }
 
 const fn default_metrics_sample() -> u32 {

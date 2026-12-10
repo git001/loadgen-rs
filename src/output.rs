@@ -313,41 +313,41 @@ fn format_connect_addrs(connect_addr_counts: &std::collections::BTreeMap<String,
 }
 
 fn format_bytes(bytes: u64) -> String {
-    const KB: f64 = 1_000.0;
-    const MB: f64 = 1_000_000.0;
-    const GB: f64 = 1_000_000_000.0;
-    let b = bytes as f64;
-
-    if b >= GB {
-        format!("{:.2} GB", b / GB)
-    } else if b >= MB {
-        format!("{:.2} MB", b / MB)
-    } else if b >= KB {
-        format!("{:.2} KB", b / KB)
-    } else {
-        format!("{bytes} B")
+    if bytes < 1_000 {
+        return format!("{bytes} B");
     }
+    format_si(bytes as f64, "B")
 }
 
 fn format_rate(bytes_per_sec: f64) -> String {
-    const KB: f64 = 1_000.0;
-    const MB: f64 = 1_000_000.0;
-    const GB: f64 = 1_000_000_000.0;
+    format_si(bytes_per_sec, "B/s")
+}
 
-    if bytes_per_sec >= GB {
-        format!("{:.2} GB/s", bytes_per_sec / GB)
-    } else if bytes_per_sec >= MB {
-        format!("{:.2} MB/s", bytes_per_sec / MB)
-    } else if bytes_per_sec >= KB {
-        format!("{:.2} KB/s", bytes_per_sec / KB)
-    } else {
-        format!("{:.2} B/s", bytes_per_sec)
+/// `value` with a decimal (SI) prefix and two decimals: "1.50 MB/s".
+fn format_si(value: f64, unit: &str) -> String {
+    const PREFIXES: [(f64, &str); 3] = [(1e9, "G"), (1e6, "M"), (1e3, "K")];
+    for (scale, prefix) in PREFIXES {
+        if value >= scale {
+            return format!("{:.2} {prefix}{unit}", value / scale);
+        }
     }
+    format!("{value:.2} {unit}")
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn bytes_and_rates_are_formatted() {
+        assert_eq!(format_bytes(999), "999 B");
+        assert_eq!(format_bytes(1_500), "1.50 KB");
+        assert_eq!(format_bytes(2_000_000), "2.00 MB");
+        assert_eq!(format_bytes(3_210_000_000), "3.21 GB");
+        assert_eq!(format_rate(512.0), "512.00 B/s");
+        assert_eq!(format_rate(1_500_000.0), "1.50 MB/s");
+        assert_eq!(format_rate(7e9), "7.00 GB/s");
+    }
     use crate::metrics::RunReport;
     use std::collections::BTreeMap;
 
